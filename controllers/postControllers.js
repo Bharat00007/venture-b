@@ -39,7 +39,7 @@ exports.createPost = async (req, res) => {
       // );
 
       // ************* FOR DEVELOPMENT PURPOSE ONLY *************
-      databaseUrl = `https://pub-e4e65ff31f4b469694a88010586c6d6e.r2.dev/${keyName}`;
+      const databaseUrl = uploadFileToR2.getR2PublicUrl(keyName);
       // Step 3: Update the post record with image URL
       await pool.query(
         `UPDATE posts SET image = $1 WHERE id = $2`,
@@ -147,7 +147,7 @@ exports.createPost = async (req, res) => {
 
 exports.hasUserLiked = async (req, res) => {
   const { postId } = req.params;
-  const userId = req.user.id;
+  const userId = req.user.userId;
 
   try {
     const likeCheck = await pool.query(
@@ -230,7 +230,7 @@ exports.getAllPosts = async (req, res) => {
     const posts = await pool.query(`
       SELECT 
         posts.*, 
-        users.username AS author_name, 
+        COALESCE(NULLIF(TRIM(users.full_name), ''), users.username) AS author_name, 
         users.avatar_url AS author_avatar,
         EXISTS (
           SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1
@@ -289,7 +289,7 @@ exports.getMyPosts = async (req, res) => {
       SELECT 
         posts.*, 
         users.username AS author_name, 
-        users.email AS author_email,
+        -- author_email omitted for security
         users.avatar_url AS author_avatar,
         EXISTS (
           SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1
@@ -474,7 +474,7 @@ exports.getPublicProfilePosts = async (req, res) => {
       SELECT 
         posts.*, 
         users.username AS author_name, 
-        users.email AS author_email,
+        -- author_email omitted for security
         users.avatar_url AS author_avatar,
         EXISTS (
           SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1

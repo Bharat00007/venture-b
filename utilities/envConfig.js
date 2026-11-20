@@ -1,0 +1,134 @@
+/**
+ * VentureFlock - Centralized Runtime Environment Configuration & Startup Validator
+ * 
+ * Validates essential environment variables during startup, enforces production requirements,
+ * and outputs sanitized diagnostic logs without exposing secret values.
+ */
+
+require('dotenv').config();
+
+const REQUIRED_CORE_VARS = [
+  'DATABASE_URL',
+  'JWT_SECRET',
+  'JWT_REFRESH_SECRET',
+];
+
+const REQUIRED_PROD_VARS = [
+  'DATABASE_URL',
+  'JWT_SECRET',
+  'JWT_REFRESH_SECRET',
+  'FRONTEND_URL',
+  'R2_ACCESS_KEY_ID',
+  'R2_SECRET_ACCESS_KEY',
+  'R2_BUCKET_NAME',
+  'R2_ACCOUNT_ID',
+];
+
+const OPTIONAL_VARS = [
+  'PORT',
+  'NODE_ENV',
+  'TRUST_PROXY',
+  'REDIS_URL',
+  'R2_PUBLIC_URL',
+  'R2_REGION',
+  'SMTP_HOST',
+  'SMTP_PORT',
+  'SMTP_USER',
+  'SMTP_PASS',
+  'SMTP_FROM',
+];
+
+/**
+ * Validates environment configuration.
+ * In production, missing critical variables will throw an error and halt startup.
+ * In development and test environments, missing variables will emit warnings.
+ */
+function validateEnv(options = {}) {
+  const isProd = options.isProduction ?? (process.env.NODE_ENV === 'production');
+  const isTest = options.isTest ?? (process.env.NODE_ENV === 'test');
+
+  if (isTest) {
+    // Tests may supply lightweight test configs; skip strict production halting
+    return { valid: true, missing: [], warnings: [] };
+  }
+
+  const checkList = isProd ? REQUIRED_PROD_VARS : REQUIRED_CORE_VARS;
+  const missing = [];
+  const warnings = [];
+
+  for (const varName of checkList) {
+    const val = process.env[varName];
+    if (!val || String(val).trim() === '') {
+      missing.push(varName);
+    }
+  }
+
+  // Warn on insecure secrets in production
+  if (isProd) {
+    const secret = process.env.JWT_SECRET || '';
+    if (secret.length < 32 || secret === 'your_jwt_secret_key' || secret === 'testsecret') {
+      warnings.push('JWT_SECRET is short or uses an insecure placeholder value.');
+    }
+    const refreshSecret = process.env.JWT_REFRESH_SECRET || '';
+    if (refreshSecret.length < 32 || refreshSecret === 'your_jwt_refresh_secret_key') {
+      warnings.push('JWT_REFRESH_SECRET is short or uses an insecure placeholder value.');
+    }
+    if (!process.env.REDIS_URL) {
+      warnings.push('REDIS_URL is not configured; in-memory fallback will not scale across multiple instances.');
+    }
+    if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
+      warnings.push('SMTP configuration is incomplete; transactional emails (NDA, verification) may fail.');
+    }
+  }
+
+  if (warnings.length > 0) {
+    console.warn('\n⚠️  Environment Configuration Warnings:');
+    for (const w of warnings) {
+      console.warn(`   - ${w}`);
+    }
+    console.warn('');
+  }
+
+  if (missing.length > 0) {
+    const errorMessage = `❌ Missing required environment variables:\n   - ${missing.join('\n   - ')}\n`;
+    if (isProd) {
+      console.error(errorMessage);
+      throw new Error(`Production startup aborted due to missing configuration: ${missing.join(', ')}`);
+    } else {
+      console.warn(`⚠️  Development warning: The following variables are missing:\n   - ${missing.join('\n   - ')}\n`);
+    }
+    return { valid: false, missing, warnings };
+  }
+
+  console.log(`✓ Environment configuration validated (${isProd ? 'production' : 'development'} mode).`);
+  return { valid: true, missing: [], warnings };
+}
+
+/**
+ * Returns safe environment summary for diagnostics (no secrets revealed)
+ */
+function getSanitizedEnvSummary() {
+  return {
+    nodeEnv: process.env.NODE_ENV || 'development',
+    port: process.env.PORT || 5000,
+    databaseConfigured: Boolean(process.env.DATABASE_URL),
+    redisConfigured: Boolean(process.env.REDIS_URL),
+    r2Configured: Boolean(
+      process.env.R2_ACCESS_KEY_ID &&
+      process.env.R2_SECRET_ACCESS_KEY &&
+      process.env.R2_BUCKET_NAME &&
+      process.env.R2_ACCOUNT_ID
+    ),
+    smtpConfigured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
+    frontendUrl: process.env.FRONTEND_URL || 'http://localhost:8080',
+    trustProxy: process.env.TRUST_PROXY || 'default',
+  };
+}
+
+module.exports = {
+  validateEnv,
+  getSanitizedEnvSummary,
+  REQUIRED_CORE_VARS,
+  REQUIRED_PROD_VARS,
+  OPTIONAL_VARS,
+};

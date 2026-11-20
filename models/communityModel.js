@@ -1,16 +1,15 @@
 const pool = require('../db');
 
-
-// Updated to match DB schema: use only valid columns, default chatrooms
-exports.createCommunity = async ({ name, description, tagline, tags, created_by, banner_url = null, logo_url = null, chatrooms }) => {
+// Updated to match DB schema: supports slug column, default chatrooms
+exports.createCommunity = async ({ name, description, tagline, tags, created_by, banner_url = null, logo_url = null, chatrooms, slug = null }) => {
   const query = `
     INSERT INTO communities 
-      (name, description, tagline, tags, created_by, banner_url, logo_url, chatrooms) 
+      (name, description, tagline, tags, created_by, banner_url, logo_url, chatrooms, slug) 
     VALUES 
-      ($1, $2, $3, $4, $5, $6, $7, $8)
+      ($1, $2, $3, $4, $5, $6, $7, $8, $9)
     RETURNING *;
   `;
-  const values = [name, description, tagline, tags, created_by, banner_url, logo_url, chatrooms || ['general', 'announcements']];
+  const values = [name, description, tagline, tags, created_by, banner_url, logo_url, chatrooms || ['general', 'announcements'], slug];
   const { rows } = await pool.query(query, values);
   return rows[0];
 };
@@ -25,7 +24,6 @@ exports.addChatroom = async (communityId, chatroomName) => {
 };
 
 exports.getAllCommunities = async (userId) => {
-  // console.log('Fetching all communities for user:', userId);
   const result = await pool.query(
     `
     SELECT 
@@ -71,10 +69,13 @@ exports.getJoinedCommunitiesForUser = async (userId) => {
   return result.rows;
 };
 
+// Resolves community by either string slug or numeric ID (with fallback)
+exports.getCommunityById = async (idOrSlug, userId) => {
+  if (!idOrSlug) return null;
+  const str = String(idOrSlug).trim();
+  const isNumeric = /^\d+$/.test(str);
 
-exports.getCommunityById = async (id, userId) => {
-  const result = await pool.query(
-    `
+  const query = `
     SELECT 
       c.*, 
       CASE 
@@ -88,10 +89,11 @@ exports.getCommunityById = async (id, userId) => {
     ON 
       c.id = cm.community_id AND cm.user_id = $2
     WHERE 
-      c.id = $1
-    `,
-    [id, userId]
-  );
+      c.slug = $1 ${isNumeric ? 'OR c.id = $3' : ''}
+    LIMIT 1
+  `;
+  const params = isNumeric ? [str, userId, parseInt(str, 10)] : [str, userId];
+  const result = await pool.query(query, params);
 
   return result.rows[0];
 };
@@ -119,11 +121,17 @@ exports.getCommunityPosts = async (creatorId) => {
 };
 
 exports.updateCommunity = async (id, fields) => {
-  const { name, description, tagline, banner, logo } = fields;
-  const result = await pool.query(
-    `UPDATE communities SET name=$1, description=$2, tagline=$3, banner=$4, logo=$5 WHERE id=$6 RETURNING *`,
-    [name, description, tagline, banner, logo, id]
-  );
+  const { name, description, tagline, banner, logo, slug } = fields;
+  let query;
+  let values;
+  if (slug) {
+    query = `UPDATE communities SET name=$1, description=$2, tagline=$3, banner=$4, logo=$5, slug=$6 WHERE id=$7 RETURNING *`;
+    values = [name, description, tagline, banner, logo, slug, id];
+  } else {
+    query = `UPDATE communities SET name=$1, description=$2, tagline=$3, banner=$4, logo=$5 WHERE id=$6 RETURNING *`;
+    values = [name, description, tagline, banner, logo, id];
+  }
+  const result = await pool.query(query, values);
   return result.rows[0];
 };
 

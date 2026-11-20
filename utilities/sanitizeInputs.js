@@ -1,8 +1,8 @@
 const { body } = require('express-validator');
 
 const sanitizeLogin = [
-  body('email').trim().escape().isEmail(),
-  body('password').trim().escape(),
+  body('email').trim().isEmail().normalizeEmail(),
+  body('password').isString().notEmpty(),
 ];
 
 module.exports = {

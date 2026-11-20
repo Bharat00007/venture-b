@@ -1,10 +1,9 @@
 const express = require('express');
 const router = express.Router();
-const { updateProfile, getProfile, updatePassword, deleteAccount , getPublicProfile} = require('../controllers/profileController');
+const { updateProfile, getProfile, updatePassword, deleteAccount, getPublicProfile } = require('../controllers/profileController');
 const authMiddleware = require('../middleware/authMiddleware');
 
 router.get('/', authMiddleware, getProfile);
-router.get('/:userId', authMiddleware, getPublicProfile);
 router.put('/', authMiddleware, updateProfile);
 router.put('/password', authMiddleware, updatePassword);
 router.delete('/', authMiddleware, deleteAccount);
@@ -14,7 +13,11 @@ const { getNotificationPreferences, updateNotificationPreferences } = require('.
 const { updatePrivacy } = require('../controllers/profileController');
 router.get('/notifications/preferences', authMiddleware, getNotificationPreferences);
 router.put('/notifications/preferences', authMiddleware, updateNotificationPreferences);
-// privacy
+
+// Privacy
 router.put('/privacy', authMiddleware, updatePrivacy);
+
+// Public profile - MUST be declared AFTER specific/nested routes
+router.get('/:userId', authMiddleware, getPublicProfile);
 
 module.exports = router;

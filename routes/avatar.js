@@ -1,45 +1,71 @@
 const express = require('express');
 const multer = require('multer');
 const path = require('path');
+const fs = require('fs');
 const authMiddleware = require('../middleware/authMiddleware');
 const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
-const pool = require('../db'); // your PostgreSQL pool
+const pool = require('../db');
 
 const router = express.Router();
 
 const storage = multer.diskStorage({
-  destination: './uploads/', // temporary local storage
+  destination: (req, file, cb) => {
+    const uploadDir = './uploads/';
+    if (!fs.existsSync(uploadDir)) {
+      fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    cb(null, uploadDir);
+  },
   filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname);
-    cb(null, `avatar_${req.user.id}${ext}`);
+    const safeExt = path.extname(file.originalname).toLowerCase();
+    const userId = req.user?.userId || 'unknown';
+    cb(null, `avatar_${userId}_${Date.now()}${safeExt}`);
   }
 });
 
-const upload = multer({ storage });
+const fileFilter = (req, file, cb) => {
+  const allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
+  if (allowedMimes.includes(file.mimetype)) {
+    cb(null, true);
+  } else {
+    cb(new Error('Invalid avatar file type. Only JPEG, PNG, and WEBP images are allowed.'), false);
+  }
+};
+
+const upload = multer({
+  storage,
+  fileFilter,
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
+});
 
 router.post('/upload-avatar', authMiddleware, upload.single('avatar'), async (req, res) => {
+  const file = req.file;
+  if (!file) {
+    return res.status(400).json({ error: 'No avatar file uploaded' });
+  }
+
+  const userId = req.user.userId;
+  const safeExt = path.extname(file.originalname).toLowerCase();
+  const keyName = `avatars/${userId}${safeExt}`;
+
   try {
-    const userId = req.user.userId;
-    const file = req.file;
-    const keyName = `avatars/${userId}${path.extname(file.originalname)}`;
-
-    console.log(`Uploading avatar for user ${userId} with key ${keyName} having file ${file.path} and mimetype ${file.mimetype}`);
-    // Upload to R2
+    console.log(`Uploading avatar for user ${userId} with key ${keyName}`);
+    // Upload to R2 (uploadFilesToR2 will unlink local file)
     const avatarUrl = await uploadFilesToR2(file.path, keyName, file.mimetype);
-
-    // Update DB
-    // ************* FOR PRODUCTION, REMOVE THIS LINE *************
-    // await pool.query(`UPDATE users SET avatar_url = $1 WHERE id = $2`, [avatarUrl, userId]);
-    // console.log(`Avatar uploaded successfully: ${avatarUrl}`);
-    
-    // ************* FOR DEVELOPMENT PURPOSE ONLY *************
-    const databaseUrl = `https://pub-e4e65ff31f4b469694a88010586c6d6e.r2.dev/${keyName}`;
+    const databaseUrl = avatarUrl;
     await pool.query(`UPDATE users SET avatar_url = $1 WHERE id = $2`, [databaseUrl, userId]);
 
-    res.json({ message: 'Avatar uploaded successfully', url: avatarUrl });
+    res.json({ message: 'Avatar uploaded successfully', url: databaseUrl });
   } catch (err) {
-    console.error(err);
+    console.error('Avatar upload error:', err);
     res.status(500).json({ error: 'Failed to upload avatar' });
+  } finally {
+    // Extra safety: ensure local file is cleaned up
+    try {
+      if (file && fs.existsSync(file.path)) {
+        fs.unlinkSync(file.path);
+      }
+    } catch (e) {}
   }
 });
 

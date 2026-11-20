@@ -1,19 +1,29 @@
-import jwt from 'jsonwebtoken';
-import dotenv from 'dotenv';
-dotenv.config();
+const jwt = require('jsonwebtoken');
+const { isUserTokenRevoked } = require('../utilities/tokenRevocation');
+require('dotenv').config();
 
-export function verifyToken(requiredRoles = []) {
-  return (req, res, next) => {
+function verifyToken(requiredRoles = []) {
+  return async (req, res, next) => {
     const authHeader = req.headers.authorization;
-    if (!authHeader) return res.status(401).json({
-      success: false,
-      message: 'No token provided',
-      error: { code: 'MISSING_TOKEN' },
-      data: {},
-    });
+    if (!authHeader) {
+      return res.status(401).json({
+        success: false,
+        message: 'No token provided',
+        error: { code: 'MISSING_TOKEN' },
+        data: {},
+      });
+    }
     const token = authHeader.split(' ')[1];
     try {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      if (await isUserTokenRevoked(decoded)) {
+        return res.status(401).json({
+          success: false,
+          message: 'Session invalidated because account was deleted',
+          error: { code: 'ACCOUNT_DELETED' },
+          data: {},
+        });
+      }
       req.user = decoded;
       if (
         requiredRoles.length &&
@@ -37,3 +47,5 @@ export function verifyToken(requiredRoles = []) {
     }
   };
 }
+
+module.exports = { verifyToken };

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const nodemailer = require('nodemailer');
 const { body, validationResult } = require('express-validator');
+const { contactLimiter } = require('../utilities/rateLimit');
 
 // Configure Nodemailer transporter
 const transporter = nodemailer.createTransport({
@@ -15,7 +16,7 @@ const transporter = nodemailer.createTransport({
 });
 
 // POST /api/contact
-router.post('/', [
+router.post('/', contactLimiter, [
   body('message').notEmpty().withMessage('Message is required'),
 ], async (req, res) => {
   // common validation

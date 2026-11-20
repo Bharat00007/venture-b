@@ -1,3 +1,4 @@
+const { validatePassword } = require('../utilities/passwordPolicy');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const fs = require('fs');
@@ -7,17 +8,57 @@ const pool = require('../db'); // Assuming you have a db.js file for database co
 const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
 const { generateAccessToken, generateRefreshToken, verifyRefreshToken, generateEmailToken, generatePasswordResetToken } = require('../utilities/tokenUtils');
 const { sendVerificationEmail, sendWelcomeEmail, sendPasswordResetEmail } = require('../utilities/emailUtils');
+const { createSignedNdaPdf, verifyNdaPdfIntegrity } = require('../utilities/ndaGenerator');
+const { extractClientIp } = require('../utilities/ipUtils');
+const { buildNdaValidityMetadata } = require('../utilities/ndaValidityUtils');
+const { validateFullName } = require('../utilities/fullNameUtils');
+const { validatePhoneNumber } = require('../utilities/phoneValidation');
+const { CURRENT_NDA_VERSION, getCanonicalNdaDocument } = require('../utilities/ndaContent');
 
-// Auth flow uses short-lived JWT access tokens and DB-backed refresh tokens.
+function escapeHtml(str) {
+  if (typeof str !== 'string') return '';
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // Refresh tokens are revoked on logout; access token validity is limited by expiry.
 // Immediate invalidation of a currently held access token requires a blacklist or token-version strategy.
 
 // const REFRESH_TOKEN_EXPIRY = 7 * 24 * 60 * 60 * 1000; // 7 days
 
+exports.getCurrentNda = async (req, res) => {
+  const requestedVersion = typeof req.query.version === 'string' && req.query.version.trim()
+    ? req.query.version.trim()
+    : CURRENT_NDA_VERSION;
+
+  const doc = getCanonicalNdaDocument(requestedVersion);
+  if (!doc) {
+    return res.status(404).json({
+      success: false,
+      message: `NDA version "${requestedVersion}" not found.`,
+      error: { code: 'NDA_VERSION_NOT_FOUND' },
+      data: {},
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    data: {
+      version: doc.version,
+      document: doc,
+    },
+  });
+};
+
 exports.register = async (req, res) => {
   const {
     email,
-    username,
+    fullName,
+    full_name,
     password,
     role,
     companyName,
@@ -25,26 +66,23 @@ exports.register = async (req, res) => {
     yearsExperience,
     address,
     contactNo,
+    countryCode,
     ndaSignedName,
     ndaSignatureImage,
-    ndaSignedAt,
-    ndaSignedTime,
-    ndaIpAddress,
-    ndaDocumentHtml,
+    signatureMethod = 'draw',
+    ndaVersion,
   } = req.body;
+
+  const submittedFullName = fullName !== undefined ? fullName : full_name;
 
   const missingFields = [];
   if (!email) missingFields.push('email');
-  if (!username) missingFields.push('username');
+  if (typeof submittedFullName !== 'string' || !submittedFullName.trim()) missingFields.push('fullName');
   if (!password) missingFields.push('password');
   if (!role) missingFields.push('role');
   if (!address) missingFields.push('address');
   if (!contactNo) missingFields.push('contactNo');
-  if (!ndaSignedName) missingFields.push('ndaSignedName');
   if (!ndaSignatureImage) missingFields.push('ndaSignatureImage');
-  if (!ndaSignedAt) missingFields.push('ndaSignedAt');
-  if (!ndaSignedTime) missingFields.push('ndaSignedTime');
-  if (!ndaIpAddress) missingFields.push('ndaIpAddress');
 
   if (missingFields.length > 0) {
     return res.status(400).json({
@@ -55,26 +93,175 @@ exports.register = async (req, res) => {
     });
   }
 
-  const normalizedContactNo = typeof contactNo === 'string' ? contactNo.trim() : contactNo;
-  if (!normalizedContactNo) {
+  // Trim leading/trailing whitespace and validate full name (no uniqueness constraints)
+  const fullNameValidation = validateFullName(submittedFullName);
+  if (!fullNameValidation.isValid) {
     return res.status(400).json({
       success: false,
-      message: 'Contact number cannot be empty',
-      error: { code: 'INVALID_INPUT' },
+      message: fullNameValidation.message,
+      error: { code: fullNameValidation.code },
+      data: {},
+    });
+  }
+  const normalizedFullName = fullNameValidation.normalizedFullName;
+
+  // Validate NDA version (default to latest canonical version when omitted)
+  const requestedNdaVersion = typeof ndaVersion === 'string' && ndaVersion.trim()
+    ? ndaVersion.trim()
+    : CURRENT_NDA_VERSION;
+  if (requestedNdaVersion !== CURRENT_NDA_VERSION) {
+    return res.status(400).json({
+      success: false,
+      message: 'NDA version is outdated or unsupported. Please review and accept the current NDA.',
+      error: { code: 'INVALID_NDA_VERSION', expectedVersion: CURRENT_NDA_VERSION },
       data: {},
     });
   }
 
+  // Reject new typed signatures and accept only 'draw' and 'upload'
+  if (signatureMethod === 'typed') {
+    return res.status(400).json({
+      success: false,
+      message: 'Typed signatures are no longer accepted. Please draw or upload your signature.',
+      error: { code: 'TYPED_SIGNATURE_NOT_ALLOWED' },
+      data: {},
+    });
+  }
+
+  const validMethods = ['draw', 'upload'];
+  if (!validMethods.includes(signatureMethod)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid signature method. Supported methods are draw and upload.',
+      error: { code: 'INVALID_SIGNATURE_METHOD' },
+      data: {},
+    });
+  }
+  const normalizedSignatureMethod = signatureMethod;
+  const trimmedNdaSignedName = typeof ndaSignedName === 'string' ? ndaSignedName.trim() : '';
+
+  if (!trimmedNdaSignedName) {
+    return res.status(400).json({
+      success: false,
+      message: 'NDA signer name is required.',
+      error: { code: 'INVALID_NDA_SIGNED_NAME' },
+      data: {},
+    });
+  }
+
+  // Decode signature image early for validation and storage
+  const isBase64DataUrl = typeof ndaSignatureImage === 'string' && ndaSignatureImage.startsWith('data:');
+  const rawBase64 = isBase64DataUrl
+    ? (ndaSignatureImage.includes(',') ? ndaSignatureImage.split(',')[1] : ndaSignatureImage)
+    : (typeof ndaSignatureImage === 'string' ? ndaSignatureImage : '');
+  const signatureBuffer = rawBase64 ? Buffer.from(rawBase64, 'base64') : null;
+
+  if (normalizedSignatureMethod === 'upload') {
+    if (!signatureBuffer || signatureBuffer.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or empty signature image file',
+        error: { code: 'INVALID_SIGNATURE_IMAGE' },
+        data: {},
+      });
+    }
+
+    // 5MB limit
+    if (signatureBuffer.length > 5 * 1024 * 1024) {
+      return res.status(400).json({
+        success: false,
+        message: 'Uploaded signature image exceeds the 5MB size limit',
+        error: { code: 'SIGNATURE_IMAGE_TOO_LARGE' },
+        data: {},
+      });
+    }
+
+    // Validate magic bytes for PNG or JPEG only (reject executables, HTML, SVG, etc.)
+    const isPng = signatureBuffer.length >= 8 &&
+      signatureBuffer[0] === 0x89 && signatureBuffer[1] === 0x50 &&
+      signatureBuffer[2] === 0x4e && signatureBuffer[3] === 0x47;
+    const isJpg = signatureBuffer.length >= 3 &&
+      signatureBuffer[0] === 0xff && signatureBuffer[1] === 0xd8 && signatureBuffer[2] === 0xff;
+
+    if (!isPng && !isJpg) {
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported signature image format. Only PNG and JPEG formats are supported.',
+        error: { code: 'UNSUPPORTED_SIGNATURE_FORMAT' },
+        data: {},
+      });
+    }
+  }
+
+  // 1. Enforce Password Policy
+  const passwordValidation = validatePassword(password);
+  if (!passwordValidation.isValid) {
+    return res.status(400).json({
+      success: false,
+      message: passwordValidation.message,
+      error: { code: 'WEAK_PASSWORD', details: passwordValidation.errors },
+      data: {},
+    });
+  }
+
+  const phoneValidation = validatePhoneNumber(contactNo, countryCode || 'IN');
+  if (!phoneValidation.isValid) {
+    return res.status(400).json({
+      success: false,
+      message: phoneValidation.error || 'Invalid contact number',
+      error: {
+        code: 'INVALID_CONTACT_NO',
+        details: phoneValidation.error,
+        countryCode: phoneValidation.countryCode,
+      },
+      data: {},
+    });
+  }
+
+  const normalizedContactNo = phoneValidation.e164;
+
+  const clientIpResult = extractClientIp(req);
+  if (!clientIpResult.ip) {
+    const forwardedHeadersPresent = [
+      'cf-connecting-ip',
+      'true-client-ip',
+      'x-vercel-forwarded-for',
+      'x-forwarded-for',
+      'x-real-ip',
+      'forwarded',
+    ].filter((headerName) => req.headers?.[headerName] !== undefined);
+    console.warn('⚠️ Client IP detection failed during registration:', {
+      error: clientIpResult.error,
+      source: clientIpResult.source,
+      isRender: process.env.RENDER === 'true' || Boolean(process.env.RENDER_SERVICE_ID),
+      trustProxyEnabled: Boolean(req.app?.get('trust proxy')),
+      hasSocketIp: Boolean(req.socket?.remoteAddress || req.connection?.remoteAddress),
+      forwardedHeadersPresent,
+    });
+    return res.status(400).json({
+      success: false,
+      message: 'Unable to determine a valid client IP address for NDA execution.',
+      error: { code: 'CLIENT_IP_DETECTION_FAILED', details: clientIpResult.error },
+      data: {},
+    });
+  }
+
+  const detectedIp = clientIpResult.ip;
+  const isIpVerified = Boolean(clientIpResult.isVerified);
+  const ipSource = clientIpResult.source || 'unknown';
+  const serverSignedAt = new Date();
+  const initialValidity = buildNdaValidityMetadata(serverSignedAt);
+
   try {
     const existingUser = await pool.query(
-      'SELECT * FROM users WHERE email = $1 OR username = $2',
-      [email, username]
+      'SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+      [email]
     );
 
     if (existingUser.rows.length > 0) {
       return res.status(409).json({
         success: false,
-        message: 'Email or username already exists',
+        message: 'An account with this email already exists',
         error: { code: 'EMAIL_EXISTS' },
         data: {},
       });
@@ -83,218 +270,147 @@ exports.register = async (req, res) => {
     const hashed = await bcrypt.hash(password, 10);
     const emailToken = generateEmailToken();
 
-    const signatureBuffer = ndaSignatureImage
-      ? Buffer.from(
-          ndaSignatureImage.includes(',')
-            ? ndaSignatureImage.split(',')[1]
-            : ndaSignatureImage,
-          'base64'
-        )
-      : null;
+    let ndaDocumentUrl = null;
+    let ndaBuffer = null;
 
-    let ndaDocumentUrl = null;  // Declare early to use after file upload
-    let ndaBuffer = null;       // Declare early to use for email attachment
+    const dbClient = await pool.connect();
+    let transactionCommitted = false;
 
-    const insertUser = await pool.query(
-      `INSERT INTO users (email, username, password, role, company_name, industry, years_experience, is_verified, email_verification_token, nda_signed_name, nda_signature_image, nda_signed_at, address, contact_no)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
-      [
-        email,
-        username,
-        hashed,
-        role,
-        companyName || null,
-        industry || null,
-        yearsExperience === '' ? null : yearsExperience,
-        false,
-        emailToken,
-        ndaSignedName || null,
-        signatureBuffer,
-        ndaSignedAt ? new Date(ndaSignedAt) : new Date(),
-        address || null,
-        contactNo || null,
-      ]
-    );
-
-    const user = insertUser.rows[0];
-    if (!user) {
-      return res.status(500).json({
-        success: false,
-        message: 'User registration failed',
-        error: { code: 'SERVER_ERROR' },
-        data: {},
-      });
-    }
-
-    const ipAddress = (req.headers['x-forwarded-for'] || req.ip || '').toString().split(',')[0].trim();
-    const userAgent = req.get('User-Agent') || 'Unknown';
-
-    console.log('NDA Data:', { email, username, address, contactNo, ndaSignedName, ndaSignedAt, ndaSignedTime, ndaIpAddress });
-
-    const finalNdaDocument = ndaDocumentHtml && ndaDocumentHtml.trim().length > 0
-      ? ndaDocumentHtml
-      : `<!DOCTYPE html>
-<html>
-  <head>
-    <meta charset="UTF-8">
-    <title>Non-Disclosure Agreement</title>
-    <style>
-      body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 900px; margin: 0 auto; padding: 20px; }
-      h1 { text-align: center; font-size: 24px; margin-bottom: 30px; }
-      h2 { font-size: 18px; margin-top: 20px; margin-bottom: 10px; border-bottom: 2px solid #333; }
-      p { margin: 10px 0; }
-      .party-info { background-color: #f5f5f5; padding: 15px; margin: 15px 0; border-left: 4px solid #333; }
-      .signature-section { margin-top: 40px; }
-      .signature-image { margin: 20px 0; border: 1px solid #ddd; padding: 10px; display: inline-block; }
-      table { width: 100%; margin: 15px 0; }
-      td { padding: 8px; border-bottom: 1px solid #ddd; }
-      .label { font-weight: bold; width: 30%; }
-    </style>
-  </head>
-  <body>
-    <h1>Non-Disclosure Agreement (NDA)</h1>
-    
-    <p style="text-align: center; margin-bottom: 30px;">This Non-Disclosure Agreement ("Agreement") is made on <strong>${ndaSignedAt}</strong></p>
-    
-    <h2>PARTIES TO THE AGREEMENT</h2>
-    
-    <div class="party-info">
-      <p><strong>1. RECEIVING PARTY - VentureFlock</strong></p>
-      <p>VentureFlock, a company established under the laws of India, having its principal office at India, represented by its authorized representative, hereinafter referred to as the "Receiving Party" or "VentureFlock".</p>
-    </div>
-    
-    <div class="party-info">
-      <p><strong>2. DISCLOSING PARTY - User</strong></p>
-      <table>
-        <tr>
-          <td class="label">Name:</td>
-          <td>${ndaSignedName}</td>
-        </tr>
-        <tr>
-          <td class="label">Email:</td>
-          <td>${email}</td>
-        </tr>
-        <tr>
-          <td class="label">Contact No:</td>
-          <td>${contactNo}</td>
-        </tr>
-        <tr>
-          <td class="label">Address:</td>
-          <td>${address}</td>
-        </tr>
-      </table>
-      <p>Hereinafter referred to as the "Disclosing Party" or "User".</p>
-    </div>
-    
-    <h2>AGREEMENT DETAILS</h2>
-    <table>
-      <tr>
-        <td class="label">Date Signed:</td>
-        <td>${ndaSignedAt}</td>
-      </tr>
-      <tr>
-        <td class="label">Time Signed:</td>
-        <td>${ndaSignedTime}</td>
-      </tr>
-      <tr>
-        <td class="label">IP Address:</td>
-        <td>${ndaIpAddress || ipAddress}</td>
-      </tr>
-    </table>
-    
-    <h2>TERMS AND CONDITIONS</h2>
-    <p>VentureFlock and the User (herein collectively referred to as the "Parties" and individually as a "Party") hereby agree to maintain strict confidentiality regarding all information disclosed and shared on the VentureFlock platform.</p>
-    
-    <p style="margin-top: 20px;"><strong>Key Terms:</strong></p>
-    <ol>
-      <li>The Disclosing Party hereby discloses certain confidential and proprietary information to the Receiving Party.</li>
-      <li>The Receiving Party agrees to keep such information strictly confidential and not disclose it to third parties.</li>
-      <li>All confidential information shall be used solely for the purposes stated in this Agreement.</li>
-      <li>This Agreement shall remain in effect for a period of 3 years from the date of signing.</li>
-      <li>No modification of this Agreement shall be valid unless made in writing and signed by both parties.</li>
-    </ol>
-    
-    <div class="signature-section">
-      <h2>SIGNATURE</h2>
-      <p><strong>Digital Signature of ${ndaSignedName}:</strong></p>
-      <div class="signature-image">
-        <img src="${ndaSignatureImage}" alt="User signature" style="max-width: 300px; height: auto; border: 1px solid #ccc;" />
-      </div>
-    </div>
-    
-    <p style="margin-top: 50px; font-size: 12px; color: #666;">
-      <strong>Document Information:</strong><br>
-      This NDA document is digitally signed and stored securely on Cloudflare R2 infrastructure.<br>
-      This is an authenticated electronic copy of the Non-Disclosure Agreement signed by ${ndaSignedName}.<br>
-      For verification purposes, this document was generated on ${new Date().toLocaleString()}.
-    </p>
-  </body>
-</html>`;
-
-    const tmpDir = path.join(__dirname, '..', 'tmp');
-    if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
-    const fileName = `nda-${user.id}-${Date.now()}.pdf`;
-    const localFile = path.join(tmpDir, fileName);
-    
-    // Convert HTML to PDF for storage
     try {
-      // Convert HTML to PDF using html-pdf library
-      const pdfOptions = {
-        format: 'A4',
-        timeout: 30000,
-      };
-      
-      await new Promise((resolve, reject) => {
-        pdf.create(finalNdaDocument, pdfOptions).toFile(localFile, (err, res) => {
-          if (err) {
-            console.error('❌ PDF creation failed:', err);
-            reject(err);
-          } else {
-            resolve(res);
-          }
+      await dbClient.query('BEGIN');
+
+      const insertUser = await dbClient.query(
+        `INSERT INTO users (email, username, full_name, password, role, company_name, industry, years_experience, is_verified, email_verification_token, nda_signed_name, nda_signature_image, nda_signed_at, nda_valid_until, address, contact_no, signature_method, nda_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::timestamptz, $14::timestamptz, $15, $16, $17, $18) RETURNING *`,
+        [
+          email,
+          normalizedFullName,
+          normalizedFullName,
+          hashed,
+          role,
+          companyName || null,
+          industry || null,
+          yearsExperience === '' ? null : yearsExperience,
+          false,
+          emailToken,
+          trimmedNdaSignedName,
+          signatureBuffer,
+          initialValidity.signedAtIso,
+          initialValidity.validUntilIso,
+          address || null,
+          normalizedContactNo || null,
+          normalizedSignatureMethod,
+          requestedNdaVersion,
+        ]
+      );
+
+      const user = insertUser.rows[0];
+      if (!user) {
+        await dbClient.query('ROLLBACK');
+        return res.status(500).json({
+          success: false,
+          message: 'User registration failed',
+          error: { code: 'SERVER_ERROR' },
+          data: {},
         });
-      });
-      
-      // Verify file was created and read into memory
-      const fileExists = fs.existsSync(localFile);
-      if (fileExists) {
-        try {
-          ndaBuffer = fs.readFileSync(localFile);
-        } catch (bufferErr) {
-          console.error('❌ Failed to read NDA file into memory:', bufferErr);
-        }
       }
-      
-      // Upload to Cloudflare R2
-      ndaDocumentUrl = await uploadFilesToR2(localFile, `nda/${fileName}`, 'application/pdf');
-      
-      // Update the users table with the NDA document URL
-      await pool.query(
-        `UPDATE users SET nda_document_url = $1 WHERE id = $2`,
-        [ndaDocumentUrl, user.id]
+
+      const persistedValidity = buildNdaValidityMetadata(
+        user.nda_signed_at || initialValidity.signedAtDate,
+        user.nda_valid_until || initialValidity.validUntilDate
       );
-    } catch (uploadError) {
-      console.error('Failed to upload NDA PDF to Cloudflare R2', uploadError);
-    }
 
-    try {
-      const signatureBuffer = ndaSignatureImage.startsWith('data:')
-        ? Buffer.from(ndaSignatureImage.split(',')[1], 'base64')
-        : Buffer.from(ndaSignatureImage, 'base64');
+      const userAgent = req.get('User-Agent') || 'Unknown';
+      const safeSignatureSrc = typeof ndaSignatureImage === 'string' && ndaSignatureImage.startsWith('data:image/')
+        ? ndaSignatureImage
+        : (ndaSignatureImage ? `data:image/png;base64,${ndaSignatureImage.replace(/[^A-Za-z0-9+/=]/g, '')}` : '');
 
-      await pool.query(
-        `INSERT INTO nda_signatures (user_id, signed_name, signature_image, signed_at, ip_address, user_agent, nda_document_url, address, contact_no) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [user.id, ndaSignedName, signatureBuffer, ndaSignedAt ? new Date(ndaSignedAt) : new Date(), ndaIpAddress || ipAddress, userAgent, ndaDocumentUrl, address, contactNo]
+      const tmpDir = path.join(__dirname, '..', 'tmp');
+      if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+      const fileName = `nda-${user.id}-${Date.now()}.pdf`;
+      const localFile = path.join(tmpDir, fileName);
+
+      try {
+        // 1. Generate full signed NDA PDF with authoritative DB-persisted timestamps, 2-year validity, and IP
+        await createSignedNdaPdf({
+          signerName: trimmedNdaSignedName,
+          email,
+          contactNo: normalizedContactNo || contactNo,
+          address,
+          signedAt: persistedValidity.signedDateIso,
+          signedTime: persistedValidity.signedTimeUtc,
+          signedAtTimestamp: persistedValidity.signedAtDate,
+          validUntilTimestamp: persistedValidity.validUntilDate,
+          ipAddress: detectedIp,
+          ipVerified: isIpVerified,
+          signatureMethod: normalizedSignatureMethod,
+          signatureImage: safeSignatureSrc,
+          documentVersion: requestedNdaVersion,
+        }, localFile);
+
+        // 2. Perform Content Integrity Verification against the canonical NDA version & certificate metadata
+        const verification = await verifyNdaPdfIntegrity(localFile, {
+          documentVersion: requestedNdaVersion,
+          signerName: trimmedNdaSignedName,
+          address,
+          expectedSignedDisplayDate: persistedValidity.signedDisplayDate,
+          expectedValidUntilDisplayDate: persistedValidity.validUntilDisplayDate,
+          expectedIpAddress: detectedIp,
+        });
+        console.log('✓ NDA Content Integrity Verified:', verification.message);
+
+        // 3. Read into memory for R2 upload and email attachment
+        if (fs.existsSync(localFile)) {
+          ndaBuffer = fs.readFileSync(localFile);
+        }
+
+        // 4. Upload to Cloudflare R2
+        ndaDocumentUrl = await uploadFilesToR2(localFile, `nda/${fileName}`, 'application/pdf');
+
+        // 5. Update user table with NDA document URL
+        await dbClient.query(
+          `UPDATE users SET nda_document_url = $1 WHERE id = $2`,
+          [ndaDocumentUrl, user.id]
+        );
+      } catch (pdfError) {
+        console.error('❌ NDA PDF Generation or Integrity Check Failed:', pdfError);
+        await dbClient.query('ROLLBACK');
+        if (fs.existsSync(localFile)) {
+          try { fs.unlinkSync(localFile); } catch (e) {}
+        }
+        return res.status(500).json({
+          success: false,
+          message: 'Failed to generate signed NDA document or verify content integrity',
+          error: { code: 'NDA_GENERATION_FAILED', details: pdfError.message },
+          data: {},
+        });
+      }
+
+      // 6. Record authoritative NDA audit trail with exact persisted UTC timestamps, valid_until, IP, & verification flag
+      await dbClient.query(
+        `INSERT INTO nda_signatures (user_id, signed_name, signature_image, signature_method, signed_at, valid_until, ip_address, ip_verified, ip_source, user_agent, nda_document_url, address, contact_no, document_version)
+         VALUES ($1,$2,$3,$4,$5::timestamptz,$6::timestamptz,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        [
+          user.id,
+          trimmedNdaSignedName,
+          signatureBuffer,
+          normalizedSignatureMethod,
+          persistedValidity.signedAtIso,
+          persistedValidity.validUntilIso,
+          detectedIp,
+          isIpVerified,
+          ipSource,
+          userAgent,
+          ndaDocumentUrl,
+          address,
+          normalizedContactNo,
+          requestedNdaVersion,
+        ]
       );
-    } catch (ndaInsertError) {
-      console.error('Failed to record NDA signature audit', ndaInsertError);
-    }
 
-    try {
-      await sendVerificationEmail(email, username, emailToken);
-      await sendWelcomeEmail(email, username, ndaBuffer);
-      
-      // Clean up temporary file immediately - content is already in memory
+      await dbClient.query('COMMIT');
+      transactionCommitted = true;
+
       try {
         if (fs.existsSync(localFile)) {
           fs.unlinkSync(localFile);
@@ -302,22 +418,51 @@ exports.register = async (req, res) => {
       } catch (cleanupErr) {
         // Ignore cleanup errors
       }
-    } catch (emailErr) {
-      console.error('Failed to send verification email:', emailErr);
-      return res.status(500).json({
+
+      try {
+        await sendVerificationEmail(email, normalizedFullName, emailToken);
+        await sendWelcomeEmail(email, normalizedFullName, ndaBuffer);
+      } catch (emailErr) {
+        console.error('Failed to send verification email:', emailErr);
+        if (process.env.NODE_ENV === 'test') {
+          console.warn('Test mode: ignoring email send failure to external SMTP server');
+        } else {
+          return res.status(500).json({
+            success: false,
+            message: 'Failed to send verification email',
+            error: { code: 'EMAIL_SEND_ERROR' },
+            data: {},
+          });
+        }
+      }
+
+      return res.status(201).json({
+        success: true,
+        message: 'Registration successful. Please verify your email.',
+        data: {
+          fullName: normalizedFullName,
+          ndaDocumentUrl,
+          ndaVersion: requestedNdaVersion,
+          ndaValidUntil: persistedValidity.validUntilIso,
+        },
+      });
+    } catch (txError) {
+      if (!transactionCommitted) {
+        try { await dbClient.query('ROLLBACK'); } catch (rbErr) {}
+      }
+      throw txError;
+    } finally {
+      dbClient.release();
+    }
+  } catch (err) {
+    if (err && err.code === '23505') {
+      return res.status(409).json({
         success: false,
-        message: 'Failed to send verification email',
-        error: { code: 'EMAIL_SEND_ERROR' },
+        message: 'An account with this email already exists',
+        error: { code: 'EMAIL_EXISTS' },
         data: {},
       });
     }
-
-    return res.status(201).json({
-      success: true,
-      message: 'Registration successful. Please verify your email.',
-      data: { ndaDocumentUrl },
-    });
-  } catch (err) {
     console.error('Registration error:', err);
     return res.status(500).json({
       success: false,
@@ -388,16 +533,17 @@ exports.login = async (req, res) => {
     }
 
     const result = await pool.query(
-      `SELECT * FROM users WHERE email = $1`,
+      `SELECT * FROM users WHERE LOWER(email) = LOWER($1)`,
       [email]
     );
 
     const user = result.rows[0];
     if (!user) {
-      return res.status(401).json({
+      console.warn(`[Auth] Failed sign-in attempt: account not found for email=${String(email).trim().toLowerCase()}`);
+      return res.status(404).json({
         success: false,
-        message: 'Account with that email does not exist',
-        error: { code: 'ACCOUNT_NOT_FOUND' },
+        message: 'No account exists with this email address. Please check your email or create an account.',
+        error: { code: 'ACCOUNT_NOT_FOUND', field: 'email' },
         data: {},
       });
     }
@@ -414,8 +560,8 @@ exports.login = async (req, res) => {
     if (!isValid) {
       return res.status(401).json({
         success: false,
-        message: 'Invalid credentials',
-        error: { code: 'INVALID_CREDENTIALS' },
+        message: 'Incorrect password. Please try again.',
+        error: { code: 'INVALID_PASSWORD', field: 'password' },
         data: {},
       });
     }
@@ -484,6 +630,17 @@ exports.refresh = async (req, res) => {
       error: { code: 'INVALID_REFRESH_TOKEN' },
       data: {},
     });
+
+    const userCheck = await pool.query(`SELECT id FROM users WHERE id = $1`, [payload.userId]);
+    if (userCheck.rowCount === 0) {
+      return res.status(401).json({
+        success: false,
+        message: 'Account no longer exists',
+        error: { code: 'ACCOUNT_DELETED' },
+        data: {},
+      });
+    }
+
     const accessToken = generateAccessToken({ userId: payload.userId, role: payload.role });
 
     return res.status(200).json({
@@ -549,10 +706,9 @@ exports.sendPasswordReset = async (req, res) => {
 
   const result = await pool.query(`SELECT * FROM users WHERE email = $1`, [email]);
   const user = result.rows[0];
-  if (!user) return res.status(404).json({
-    success: false,
-    message: 'User not found',
-    error: { code: 'USER_NOT_FOUND' },
+  if (!user) return res.status(200).json({
+    success: true,
+    message: 'If an account with that email exists, a password reset link has been sent.',
     data: {},
   });
 
@@ -583,6 +739,16 @@ exports.resetPassword = async (req, res) => {
     error: { code: 'INVALID_TOKEN' },
     data: {},
   });
+
+  const passwordValidation = validatePassword(newPassword);
+  if (!passwordValidation.isValid) {
+    return res.status(400).json({
+      success: false,
+      message: passwordValidation.message,
+      error: { code: 'WEAK_PASSWORD', details: passwordValidation.errors },
+      data: {},
+    });
+  }
 
   const hashed = await bcrypt.hash(newPassword, 10);
   await pool.query(

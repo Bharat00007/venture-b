@@ -117,7 +117,7 @@ const setupChatHandlers = (io) => {
 
           // Store metadata for frontend (URL, type, name)
           uploadedAttachments.push({
-            url: `https://pub-e4e65ff31f4b469694a88010586c6d6e.r2.dev/${fileKey}`,
+            url: fileUrl || uploadFilesToR2.getR2PublicUrl(fileKey),
             contentType: contentType,
             name: `${fileName}.${ext}`,
           });

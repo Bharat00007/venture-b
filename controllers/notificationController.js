@@ -26,12 +26,12 @@ exports.getNotifications = async (req, res) => {
       timestamp: n.timestamp,
       recipient: {
         name: n.recipient_name || "Someone",
-        avatar: n.recipient_avatar || "/default-avatar.png"
+        avatar: n.recipient_avatar || null
       },
       actor: {
         id: n.actor_id,
         name: n.actor_name || "Someone",
-        avatar: n.actor_avatar || "/default-avatar.png"
+        avatar: n.actor_avatar || null
       }
     }));
     res.json(notifications);

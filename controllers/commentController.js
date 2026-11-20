@@ -85,6 +85,7 @@ exports.getAllComments = async (req, res) => {
     `, [postId]);
 
     const comments = result.rows;
+    if (!comments.length) return res.json([]);
 
     // Fetch all comment_ids liked by the current user for this post
     const likedResult = await pool.query(`
@@ -109,7 +110,7 @@ exports.getAllComments = async (req, res) => {
       author: {
         name: comment.name,
         authorId: comment.author_id,
-        avatar: comment.author_avatar || 'https://i.pravatar.cc/150?img=3' // Fallback avatar
+        avatar: comment.author_avatar || null // Fallback avatar handled by initials component
       },
       role: comment.role,
       years_experience: comment.years_experience,

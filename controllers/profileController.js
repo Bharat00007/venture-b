@@ -1,3 +1,6 @@
+const { validatePassword } = require('../utilities/passwordPolicy');
+const { revokeUserAccessTokens } = require('../utilities/tokenRevocation');
+const { validateFullName } = require('../utilities/fullNameUtils');
 const bcrypt = require('bcrypt');
 const pool = require('../db');
 
@@ -15,9 +18,23 @@ const ensurePrivacyColumns = async () => {
 exports.ensurePrivacyColumns = ensurePrivacyColumns;
 
 exports.getProfile = async (req, res) => {
-  const result = await pool.query(`SELECT * FROM users WHERE id=$1`, [req.user.userId]);
-  let user = result.rows[0];
-  res.json(user);
+  try {
+    const result = await pool.query(
+      `SELECT id, email, COALESCE(NULLIF(TRIM(full_name), ''), username) AS full_name, username, role, company_name, industry, years_experience, bio, location, avatar_url, address, contact_no, is_verified, show_activity, allow_mentions, nda_signed_name, nda_signed_at, nda_valid_until, nda_document_url, signature_method, notification_preferences FROM users WHERE id=$1`,
+      [req.user.userId]
+    );
+    const user = result.rows[0];
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    res.json({
+      ...user,
+      fullName: user.full_name,
+    });
+  } catch (err) {
+    console.error('Error fetching profile:', err);
+    res.status(500).json({ message: 'Failed to fetch profile' });
+  }
 };
 
 // Get notification preferences for the authenticated user
@@ -60,27 +77,79 @@ exports.updateNotificationPreferences = async (req, res) => {
 };
 
 exports.getPublicProfile = async (req, res) => {
-  const userId = req.params.userId;
-  const result = await pool.query(`SELECT * FROM users WHERE id=$1`, [userId]);
-  let user = result.rows[0];
-  res.json(user);
+  const userId = parseInt(req.params.userId, 10);
+  if (isNaN(userId)) {
+    return res.status(400).json({ error: 'Invalid user ID' });
+  }
+  try {
+    const result = await pool.query(
+      `SELECT id, COALESCE(NULLIF(TRIM(full_name), ''), username) AS full_name, username, role, company_name, industry, years_experience, bio, location, avatar_url, show_activity, allow_mentions FROM users WHERE id=$1`,
+      [userId]
+    );
+    const user = result.rows[0];
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    res.json({
+      ...user,
+      fullName: user.full_name,
+    });
+  } catch (err) {
+    console.error('Error fetching public profile:', err);
+    res.status(500).json({ error: 'Failed to fetch public profile' });
+  }
 };
 
 exports.updateProfile = async (req, res) => {
-  const { username, role, companyName, industry, yearsExperience, bio, location } = req.body;
-  const result = await pool.query(
-    `UPDATE users SET username=$1, role=$2, company_name=$3, industry=$4, years_experience=$5, bio=$6, location=$7 WHERE id=$8 RETURNING *`,
-    [username, role, companyName, industry, yearsExperience, bio, location, req.user.userId]
-  );
-  res.json(result.rows[0]);
+  try {
+    const { fullName, full_name, username, role, companyName, industry, yearsExperience, bio, location } = req.body;
+    const submittedFullName = fullName !== undefined ? fullName : (full_name !== undefined ? full_name : username);
+
+    const currentUserResult = await pool.query(
+      'SELECT id, COALESCE(NULLIF(TRIM(full_name), \'\'), username) AS full_name, username FROM users WHERE id = $1',
+      [req.user.userId]
+    );
+    const currentUser = currentUserResult.rows[0];
+    if (!currentUser) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    let nextFullName = currentUser.full_name || currentUser.username;
+    if (submittedFullName !== undefined) {
+      const validation = validateFullName(submittedFullName);
+      if (!validation.isValid) {
+        return res.status(400).json({
+          message: validation.message,
+          error: { code: validation.code },
+        });
+      }
+      nextFullName = validation.normalizedFullName;
+    }
+
+    const result = await pool.query(
+      `UPDATE users SET username=$1, full_name=$1, role=$2, company_name=$3, industry=$4, years_experience=$5, bio=$6, location=$7 WHERE id=$8 
+       RETURNING id, email, full_name, username, role, company_name, industry, years_experience, bio, location, avatar_url, address, contact_no, is_verified, show_activity, allow_mentions`,
+      [nextFullName, role, companyName, industry, yearsExperience, bio, location, req.user.userId]
+    );
+    if (!result.rows[0]) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    res.json({
+      ...result.rows[0],
+      fullName: result.rows[0].full_name,
+    });
+  } catch (err) {
+    console.error('Error updating profile:', err);
+    res.status(500).json({ message: 'Failed to update profile' });
+  }
 };
 
 // Update privacy settings for authenticated user
 exports.updatePrivacy = async (req, res) => {
   try {
-  const { showActivity, allowMentions } = req.body || {};
-  const sanitizedShowActivity = typeof showActivity === 'boolean' ? showActivity : null;
-  const sanitizedAllowMentions = typeof allowMentions === 'boolean' ? allowMentions : null;
+    const { showActivity, allowMentions } = req.body || {};
+    const sanitizedShowActivity = typeof showActivity === 'boolean' ? showActivity : null;
+    const sanitizedAllowMentions = typeof allowMentions === 'boolean' ? allowMentions : null;
 
     // Build dynamic update
     const fields = [];
@@ -100,7 +169,7 @@ exports.updatePrivacy = async (req, res) => {
     }
 
     values.push(req.user.userId);
-  const q = `UPDATE users SET ${fields.join(', ')} WHERE id = $${idx} RETURNING show_activity, allow_mentions`;
+    const q = `UPDATE users SET ${fields.join(', ')} WHERE id = $${idx} RETURNING show_activity, allow_mentions`;
     const result = await pool.query(q, values);
     res.json({ privacy: result.rows[0] });
   } catch (err) {
@@ -113,14 +182,26 @@ exports.updatePassword = async (req, res) => {
   const userId = req.user.userId;
   const { currentPassword, newPassword } = req.body;
 
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ message: 'Current password and new password are required' });
+  }
+
   try {
     const result = await pool.query('SELECT password FROM users WHERE id = $1', [userId]);
     const user = result.rows[0];
     if (!user) return res.status(404).json({ message: 'User not found' });
 
-    const match = await bcrypt.compare(currentPassword, user.password);
+    let storedHash = user.password;
+    if (Buffer.isBuffer(storedHash)) storedHash = storedHash.toString('utf8');
+    if (typeof storedHash === 'string') storedHash = storedHash.trim();
+
+    const match = await bcrypt.compare(currentPassword, storedHash);
     if (!match) return res.status(400).json({ message: 'Current password is incorrect' });
 
+    const passwordValidation = validatePassword(newPassword);
+    if (!passwordValidation.isValid) {
+      return res.status(400).json({ message: passwordValidation.message, details: passwordValidation.errors });
+    }
     const hashed = await bcrypt.hash(newPassword, 10);
     await pool.query('UPDATE users SET password = $1 WHERE id = $2', [hashed, userId]);
 
@@ -132,11 +213,34 @@ exports.updatePassword = async (req, res) => {
 };
 
 exports.deleteAccount = async (req, res) => {
+  const confirmation = req.body?.confirmation;
+  if (confirmation !== 'DELETE') {
+    return res.status(400).json({
+      success: false,
+      message: 'Explicit confirmation ("DELETE") is required to permanently delete your account.',
+      error: { code: 'CONFIRMATION_REQUIRED' },
+    });
+  }
+
   const userId = req.user.userId;
   const client = await pool.connect();
+  let deleted = false;
 
   try {
     await client.query('BEGIN');
+
+    const { rowCount: userExists } = await client.query(
+      'SELECT id FROM users WHERE id = $1',
+      [userId]
+    );
+    if (userExists === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        success: false,
+        message: 'Account not found.',
+        error: { code: 'ACCOUNT_NOT_FOUND' },
+      });
+    }
 
     // 1. Decrement member count in communities
     const { rows: joinedCommunities } = await client.query(
@@ -181,36 +285,47 @@ exports.deleteAccount = async (req, res) => {
     // 6. Delete user’s comments
     await client.query('DELETE FROM comments WHERE user_id = $1', [userId]);
 
-    // 7. Decrement community post counts for user's posts
-    const { rows: userPosts } = await client.query(
-      'SELECT id, tags FROM posts WHERE author_id = $1',
-      [userId]
-    );
-
-    // 8. Delete user's posts
+    // 7. Delete user's posts
     await client.query('DELETE FROM posts WHERE author_id = $1', [userId]);
 
-    // 9. Delete communities created by this user
+    // 8. Delete communities created by this user and all related child records
     const { rows: ownedCommunities } = await client.query(
       'SELECT id FROM communities WHERE created_by = $1',
       [userId]
     );
 
     for (const { id: communityId } of ownedCommunities) {
-      // Delete all members of this community
       await client.query('DELETE FROM community_members WHERE community_id = $1', [communityId]);
+      await client.query('DELETE FROM community_user_settings WHERE community_id = $1', [communityId]);
+      await client.query('DELETE FROM community_reports WHERE community_id = $1', [communityId]);
       await client.query('DELETE FROM communities WHERE id = $1', [communityId]);
     }
 
-    // 10. Finally delete the user
+    // 8b. Delete NDA audit records & community user settings / reports referencing the user
+    await client.query('DELETE FROM nda_signatures WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM community_user_settings WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM community_reports WHERE reported_by = $1 OR reported_user_id = $1', [userId]);
+
+    // 9. Finally delete the user
     await client.query('DELETE FROM users WHERE id = $1', [userId]);
 
     await client.query('COMMIT');
-    res.json({ message: 'Account deleted successfully' });
+    deleted = true;
+    await revokeUserAccessTokens(userId);
+
+    res.clearCookie('refreshToken', {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'lax',
+      path: '/',
+    });
+    res.json({ success: true, message: 'Account deleted successfully' });
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (!deleted) {
+      await client.query('ROLLBACK');
+    }
     console.error('Error deleting account:', err);
-    res.status(500).json({ message: 'Failed to delete account' });
+    res.status(500).json({ success: false, message: 'Failed to delete account' });
   } finally {
     client.release();
   }

@@ -1,8 +1,25 @@
+const { generateUniqueSlug, resolveCommunity } = require('../utilities/slugUtils');
 const fs = require('fs');
 const path = require('path');
 const communityModel = require('../models/communityModel');
 const pool = require('../db');
 const uploadToR2 = require('../utilities/uploadFilesToR2');
+async function isCommunityAdmin(communityId, userId) {
+  const comm = await resolveCommunity(communityId);
+  if (!comm) return false;
+  const result = await pool.query(
+    `SELECT role FROM community_members WHERE community_id = $1 AND user_id = $2`,
+    [comm.id, userId]
+  );
+  return result.rows.length > 0 && result.rows[0].role === 'admin';
+}
+
+async function isCommunityOwner(communityId, userId) {
+  const comm = await resolveCommunity(communityId);
+  if (!comm) return false;
+  return comm.created_by === userId;
+}
+
 
 exports.createCommunity = async (req, res) => {
   console.log('🟢 createCommunity controller triggered');
@@ -32,12 +49,13 @@ exports.createCommunity = async (req, res) => {
 
     // Step 1: Insert community WITH default chatrooms
     const defaultChatrooms = ['general', 'announcements'];
+    const slug = await generateUniqueSlug(name);
     const insertQuery = `
-      INSERT INTO communities (name, description, tagline, created_by, tags, chatrooms)
-      VALUES ($1, $2, $3, $4, $5, $6)
+      INSERT INTO communities (name, description, tagline, created_by, tags, chatrooms, slug)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
       RETURNING *
     `;
-    const insertValues = [name, description, tagline, created_by, parsedTags, defaultChatrooms];
+    const insertValues = [name, description, tagline, created_by, parsedTags, defaultChatrooms, slug];
     console.log('Executing initial DB insert with values:', insertValues);
     const insertResult = await pool.query(insertQuery, insertValues);
     const community = insertResult.rows[0];
@@ -57,7 +75,7 @@ exports.createCommunity = async (req, res) => {
       fs.mkdirSync(path.dirname(bannerTempPath), { recursive: true });
       fs.writeFileSync(bannerTempPath, bannerFile.buffer);
       await uploadToR2(bannerTempPath, bannerKey, bannerFile.mimetype);
-      banner_url = `https://pub-e4e65ff31f4b469694a88010586c6d6e.r2.dev/${bannerKey}`;
+      banner_url = uploadToR2.getR2PublicUrl(bannerKey);
       console.log('Banner uploaded:', banner_url);
     }
 
@@ -68,7 +86,7 @@ exports.createCommunity = async (req, res) => {
       fs.mkdirSync(path.dirname(logoTempPath), { recursive: true });
       fs.writeFileSync(logoTempPath, logoFile.buffer);
       await uploadToR2(logoTempPath, logoKey, logoFile.mimetype);
-      logo_url = `https://pub-e4e65ff31f4b469694a88010586c6d6e.r2.dev/${logoKey}`;
+      logo_url = uploadToR2.getR2PublicUrl(logoKey);
       console.log('Logo uploaded:', logo_url);
     }
 
@@ -135,7 +153,9 @@ exports.createCommunity = async (req, res) => {
 
 exports.addChatroom = async (req, res) => {
   try {
-    const communityId = req.params.id;
+    const comm = await resolveCommunity(req.params.id);
+    if (!comm) return res.status(404).json({ error: 'Community not found' });
+    const communityId = comm.id;
     const { chatroomName } = req.body;
     if (!chatroomName) {
       return res.status(400).json({ error: 'Chatroom name is required' });
@@ -181,11 +201,12 @@ exports.getCommunitiesForUser = async (req, res) => {
 
 exports.toggleCommunityJoinStatus = async (req, res) => {
   try {
-    const communityId = req.params.id;
     const userId = req.user.userId;
-
-    // Check if the community exists
-    const community = await communityModel.getCommunityById(communityId, userId);
+    const community = await communityModel.getCommunityById(req.params.id, userId);
+    if (!community) {
+      return res.status(404).json({ error: 'Community not found' });
+    }
+    const communityId = community.id;
     if (!community) {
       return res.status(404).json({ error: 'Community not found' });
     }
@@ -266,9 +287,9 @@ exports.getCommunityById = async (req, res) => {
 
 exports.updateCommunityRules = async (req, res) => {
   try {
-    console.log('request body: ', req.body);
-    const { rules } = req.body;
-    const communityId = req.params.id;
+    const comm = await resolveCommunity(req.params.id);
+    if (!comm) return res.status(404).json({ error: 'Community not found' });
+    const communityId = comm.id;
 
     if (!rules) {
       return res.status(400).json({ error: 'Rules are required' });
@@ -287,8 +308,9 @@ exports.updateCommunityRules = async (req, res) => {
 exports.deleteCommunity = async (req, res) => {
   console.log('🟢 deleteCommunity controller triggered');
   try {
-    const communityId = req.params.id;
-    const community = await communityModel.getCommunityById(communityId, req.user.userId);
+    const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
+    if (!community) return res.status(404).json({ error: 'Community not found' });
+    const communityId = community.id;
     console.log('Fetched community for deletion:', community);
     if (!community) return res.status(404).json({ error: 'Community not found' });
     // Optionally: check if req.user.userId === community.created_by
@@ -313,7 +335,9 @@ exports.deleteCommunity = async (req, res) => {
 
 exports.getCommunityMembers = async (req, res) => {
   try {
-    const communityId = req.params.id;
+    const comm = await resolveCommunity(req.params.id);
+    if (!comm) return res.status(404).json({ error: 'Community not found' });
+    const communityId = comm.id;
     const result = await pool.query(
       `SELECT u.id, u.username AS name, u.avatar_url AS avatar, 'offline' AS status, cm.role, cm.joined_at
        FROM community_members cm
@@ -339,7 +363,9 @@ exports.getCommunityMembers = async (req, res) => {
 
 // Remove a member from a community (admin only)
 exports.removeCommunityMember = async (req, res) => {
-  const communityId = req.params.id;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
   const userId = req.params.userId;
   const actingUserId = req.user.userId;
   try {
@@ -377,7 +403,9 @@ exports.removeCommunityMember = async (req, res) => {
 
 // Promote a member to moderator (admin only)
 exports.promoteToModerator = async (req, res) => {
-  const communityId = req.params.id;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
   const userId = req.params.userId;
   const actingUserId = req.user.userId;
 
@@ -419,7 +447,9 @@ exports.promoteToModerator = async (req, res) => {
 
 // Demote a moderator to member (admin only)
 exports.demoteToMember = async (req, res) => {
-  const communityId = req.params.id;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
   const userId = req.params.userId;
   const actingUserId = req.user.userId;
   try {
@@ -453,7 +483,9 @@ exports.demoteToMember = async (req, res) => {
 
 // Report a message or member
 exports.createReport = async (req, res) => {
-  const { id: communityId } = req.params;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
   const { reportedType, reportedId, reason, gotReported } = req.body;
   const userId = req.user.userId;
   if (!['message', 'member'].includes(reportedType)) return res.status(400).json({ error: 'Invalid type' });
@@ -482,7 +514,9 @@ exports.createReport = async (req, res) => {
 
 // Get all open reports for a community (admin/moderator only)
 exports.getReports = async (req, res) => {
-  const { id: communityId } = req.params;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
   const userId = req.user.userId;
   const roleRes = await pool.query(
     `SELECT role FROM community_members WHERE community_id=$1 AND user_id=$2`,
@@ -500,7 +534,10 @@ exports.getReports = async (req, res) => {
 
 // Resolve a report (admin/moderator only)
 exports.resolveReport = async (req, res) => {
-  const { id: communityId, reportId } = req.params;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
+  const { reportId } = req.params;
   const userId = req.user.userId;
   const roleRes = await pool.query(
     `SELECT role FROM community_members WHERE community_id=$1 AND user_id=$2`,
@@ -535,7 +572,10 @@ exports.resolveReport = async (req, res) => {
 
 // Revoke (delete) a report (reporter only)
 exports.revokeReport = async (req, res) => {
-  const { id: communityId, reportId } = req.params;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
+  const { reportId } = req.params;
   const userId = req.user.userId;
 
   // Get the reported user's id and email directly from community_reports
@@ -579,7 +619,10 @@ exports.revokeReport = async (req, res) => {
 // Warn a user (admin only)
 exports.warnUser = async (req, res) => {
   console.log('Warn user controller triggered');
-  const { id: communityId, userId } = req.params;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
+  const { userId } = req.params;
   const actingUserId = req.user.userId;
   console.log('Parameters:', { communityId, userId, actingUserId });
   try {
@@ -602,7 +645,10 @@ exports.warnUser = async (req, res) => {
 
 // Get per-user, per-community settings
 exports.getUserSettings = async (req, res) => {
-  const { id: communityId, userId } = req.params;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
+  const { userId } = req.params;
   try {
     const result = await pool.query(
       'SELECT * FROM community_user_settings WHERE community_id=$1 AND user_id=$2',
@@ -612,8 +658,14 @@ exports.getUserSettings = async (req, res) => {
     console.log('Fetched settings:', result.rows[0]);
     if (!result.rows.length) {
       console.log('No settings found for communityId:', communityId, 'userId:', userId);
-      console.log('result rows: ', result.rows.length);
-      return res.status(404).json({ error: 'Settings not found' });
+      return res.json({
+        community_id: communityId,
+        user_id: userId,
+        all_messages: true,
+        mentions: true,
+        reactions: true,
+        announcements: true
+      });
     }
     res.json(result.rows[0]);
   } catch (err) {
@@ -623,7 +675,10 @@ exports.getUserSettings = async (req, res) => {
 
 // Save per-user, per-community settings
 exports.saveUserSettings = async (req, res) => {
-  const { id: communityId, userId } = req.params;
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const communityId = comm.id;
+  const { userId } = req.params;
   const settings = req.body;
   try {
     const result = await pool.query(
@@ -673,22 +728,25 @@ exports.saveUserSettings = async (req, res) => {
 exports.updateGeneralSettings = async (req, res) => {
   console.log('🟢 updateGeneralCommunitySettings controller triggered');
   try {
-    const communityId = req.params.id;
     const { name, description, tagline, tags } = req.body;
     if (!name || !description || !tagline || !tags) {
       console.warn('Missing required fields:', { name, description, tagline, tags });
       return res.status(400).json({ error: 'All feilds are required' });
     }
-    // Check if the community exists
-    const community = await communityModel.getCommunityById(communityId, req.user.userId);
+    const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
     if (!community) {
       return res.status(404).json({ error: 'Community not found' });
     }
-    // Optionally: check if req.user.userId === community.created_by
-    console.log('About to update community with ID:', communityId);
+    const communityId = community.id;
+
+    let slug = community.slug;
+    if (name && name !== community.name) {
+      slug = await generateUniqueSlug(name, communityId);
+    }
+
     const updateResult = await pool.query(
-      `UPDATE communities SET name = $1, description = $2, tagline = $3, tags = $4 WHERE id = $5 RETURNING *`,
-      [name, description, tagline, tags, communityId]
+      `UPDATE communities SET name = $1, description = $2, tagline = $3, tags = $4, slug = $5 WHERE id = $6 RETURNING *`,
+      [name, description, tagline, tags, slug, communityId]
     );
     console.log('Community updated successfully:', updateResult.rows[0]);
     res.json({ community: updateResult.rows[0] });
