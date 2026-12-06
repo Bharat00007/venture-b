@@ -26,10 +26,24 @@ const { createSubscriber } = require('./redis/pubsub');
 const { setupChatHandlers } = require('./socket/chatHandler');
 const { Server } = require('socket.io');
 
-const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:8080')
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter(Boolean);
+const allowedOrigins = [
+  'http://localhost:8080',
+  'http://localhost:5173',
+  'https://venture-f.vercel.app',
+  ...(process.env.FRONTEND_URL || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+];
+const allowedOriginSet = new Set(allowedOrigins);
+
+const corsOrigin = (origin, callback) => {
+  if (!origin || allowedOriginSet.has(origin)) {
+    callback(null, true);
+    return;
+  }
+  callback(null, false);
+};
 
 const app = express();
 
@@ -51,7 +65,7 @@ app.set('trust proxy', trustProxyConfig);
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: allowedOrigins, methods: ['GET', 'POST'], credentials: true },
+  cors: { origin: corsOrigin, methods: ['GET', 'POST'], credentials: true },
   maxHttpBufferSize: 10 * 1024 * 1024,
 });
 
@@ -66,8 +80,10 @@ subscriber.on('error', (err) => console.error('Redis Subscriber Error', err));
 setupChatHandlers(io);
 
 app.use(cors({
-  origin: allowedOrigins,
-  credentials: true, 
+  origin: corsOrigin,
+  credentials: true,
+  methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
 }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
