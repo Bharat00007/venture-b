@@ -485,11 +485,36 @@ function createSignedNdaPdf(data, localFilePath) {
       },
     };
 
+    // PhantomJS 2.1.1 fails on OpenSSL 3 (Ubuntu 22.04/24.04) unless OPENSSL_CONF=/dev/null
+    if (process.platform === 'linux' && !process.env.OPENSSL_CONF) {
+      pdfOptions.childProcessOptions = {
+        env: { ...process.env, OPENSSL_CONF: '/dev/null' },
+      };
+    }
+
     pdf.create(html, pdfOptions).toFile(localFilePath, (err, res) => {
       if (err) {
-        return reject(err);
+        return reject(new Error(`PDF rendering failed: ${err.message || err}`));
       }
-      resolve(res.filename);
+      const targetPath = (res && res.filename) || localFilePath;
+      if (!fs.existsSync(targetPath)) {
+        return reject(new Error('PDF rendering completed but output file was not created.'));
+      }
+      const stats = fs.statSync(targetPath);
+      if (stats.size < 5) {
+        return reject(new Error('Generated PDF file is empty or truncated.'));
+      }
+      const header = Buffer.alloc(5);
+      const fd = fs.openSync(targetPath, 'r');
+      try {
+        fs.readSync(fd, header, 0, 5, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (header.toString('ascii') !== '%PDF-') {
+        return reject(new Error('Generated file is not a valid PDF document.'));
+      }
+      resolve(targetPath);
     });
   });
 }
@@ -583,6 +608,12 @@ async function verifyNdaPdfIntegrity(pdfFilePath, optionsOrDocxPath) {
   const documentVersion = options.documentVersion || CURRENT_NDA_VERSION;
   const pdfText = await extractPdfText(pdfFilePath);
   const cleanPdf = toCleanAlnum(pdfText);
+  const compactPdf = cleanPdf.replace(/\s+/g, '');
+  const containsIntegrityText = (value) => {
+    const cleanTarget = toCleanAlnum(value);
+    if (!cleanTarget) return true;
+    return cleanPdf.includes(cleanTarget) || compactPdf.includes(cleanTarget.replace(/\s+/g, ''));
+  };
 
   if (documentVersion === 'v1.0') {
     const candidatePaths = [
@@ -650,7 +681,7 @@ async function verifyNdaPdfIntegrity(pdfFilePath, optionsOrDocxPath) {
   const missing = [];
   linesToCheck.forEach((line, idx) => {
     const cleanLine = toCleanAlnum(line);
-    if (cleanLine && !cleanPdf.includes(cleanLine)) {
+    if (cleanLine && !containsIntegrityText(line)) {
       missing.push({ idx, text: line });
     }
   });
@@ -668,24 +699,24 @@ async function verifyNdaPdfIntegrity(pdfFilePath, optionsOrDocxPath) {
 
   const requiredValidityLabels = ['NDA VALIDITY', 'Agreement Signed On:', 'Valid Until:'];
   for (const label of requiredValidityLabels) {
-    if (!cleanPdf.includes(toCleanAlnum(label))) {
+    if (!containsIntegrityText(label)) {
       throw new Error(`NDA Content Integrity Verification Failed: Missing required validity label "${label}" in signed NDA PDF.`);
     }
   }
 
-  if (options.expectedSignedDisplayDate && !cleanPdf.includes(toCleanAlnum(options.expectedSignedDisplayDate))) {
+  if (options.expectedSignedDisplayDate && !containsIntegrityText(options.expectedSignedDisplayDate)) {
     throw new Error(
       `NDA Content Integrity Verification Failed: Signed date "${options.expectedSignedDisplayDate}" missing from signed NDA PDF.`
     );
   }
 
-  if (options.expectedValidUntilDisplayDate && !cleanPdf.includes(toCleanAlnum(options.expectedValidUntilDisplayDate))) {
+  if (options.expectedValidUntilDisplayDate && !containsIntegrityText(options.expectedValidUntilDisplayDate)) {
     throw new Error(
       `NDA Content Integrity Verification Failed: Valid Until date "${options.expectedValidUntilDisplayDate}" missing from signed NDA PDF.`
     );
   }
 
-  if (options.expectedIpAddress && !cleanPdf.includes(toCleanAlnum(options.expectedIpAddress))) {
+  if (options.expectedIpAddress && !containsIntegrityText(options.expectedIpAddress)) {
     throw new Error(
       `NDA Content Integrity Verification Failed: Client IP "${options.expectedIpAddress}" missing from signed NDA PDF.`
     );
