@@ -1,7 +1,7 @@
 const express = require('express');
 const request = require('supertest');
 
-// Mock nodemailer and contactLimiter before requiring contactRoutes
+// Mock nodemailer and rateLimit before requiring routes
 const mockSendMail = jest.fn();
 jest.mock('nodemailer', () => ({
   createTransport: jest.fn(() => ({
@@ -127,5 +127,146 @@ describe('Landing-page /api/contact endpoint', () => {
     expect(res.body.error).toBe('EMAIL_SEND_FAILED');
     expect(JSON.stringify(res.body)).not.toContain('ECONNREFUSED');
     expect(JSON.stringify(res.body)).not.toContain('secret');
+  });
+});
+
+describe('NDA registration failure & transaction rollback paths', () => {
+  function setupIsolatedRegisterApp({
+    pdfError = null,
+    integrityError = null,
+    r2Error = null,
+    dbCommitError = null,
+  }) {
+    let app;
+    const dbClientQuery = jest.fn(async (sql) => {
+      if (sql.includes('INSERT INTO users')) {
+        return {
+          rows: [{
+            id: 999,
+            nda_signed_at: new Date('2026-12-07T00:00:00.000Z'),
+            nda_valid_until: new Date('2028-12-07T00:00:00.000Z'),
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO nda_signatures') && dbCommitError) {
+        throw dbCommitError;
+      }
+      return { rows: [] };
+    });
+    const dbClientRelease = jest.fn();
+    const deleteFromR2 = jest.fn().mockResolvedValue(undefined);
+    const uploadFilesToR2 = jest.fn(async () => {
+      if (r2Error) throw r2Error;
+      return 'https://cdn.example.com/nda/nda-999.pdf';
+    });
+    uploadFilesToR2.deleteFromR2 = deleteFromR2;
+
+    jest.isolateModules(() => {
+      jest.doMock('../db', () => ({
+        query: jest.fn(async () => ({ rows: [] })),
+        connect: jest.fn(async () => ({
+          query: dbClientQuery,
+          release: dbClientRelease,
+        })),
+      }));
+      jest.doMock('../utilities/ndaGenerator', () => ({
+        createSignedNdaPdf: jest.fn(async () => {
+          if (pdfError) throw pdfError;
+          return '/tmp/fake.pdf';
+        }),
+        verifyNdaPdfIntegrity: jest.fn(async () => {
+          if (integrityError) throw integrityError;
+          return { isValid: true, message: 'Verified' };
+        }),
+      }));
+      jest.doMock('../utilities/uploadFilesToR2', () => uploadFilesToR2);
+      jest.doMock('../utilities/emailUtils', () => ({
+        sendVerificationEmail: jest.fn().mockResolvedValue(undefined),
+        sendWelcomeEmail: jest.fn().mockResolvedValue(undefined),
+        sendPasswordResetEmail: jest.fn().mockResolvedValue(undefined),
+      }));
+
+      const authController = require('../controllers/authController');
+      app = express();
+      app.use(express.json());
+      app.post('/api/auth/register', (req, res) => {
+        req.headers['x-forwarded-for'] = '203.0.113.10';
+        return authController.register(req, res);
+      });
+    });
+
+    return { app, dbClientQuery, dbClientRelease, uploadFilesToR2, deleteFromR2 };
+  }
+
+  const validPayload = {
+    email: 'founder@example.com',
+    fullName: 'Alice Founder',
+    password: 'StrongPassword123!',
+    role: 'founder',
+    address: '123 Startup Lane, Nagpur',
+    contactNo: '9876543210',
+    countryCode: 'IN',
+    ndaSignedName: 'Alice Founder',
+    ndaSignatureImage: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    signatureMethod: 'draw',
+    ndaVersion: 'v2.0',
+  };
+
+  test('rolls back DB and returns NDA_GENERATION_FAILED when PDF generation fails', async () => {
+    const { app, dbClientQuery, uploadFilesToR2 } = setupIsolatedRegisterApp({
+      pdfError: new Error('PhantomJS Auto configuration failed at /secret/path'),
+    });
+
+    const res = await request(app).post('/api/auth/register').send(validPayload);
+
+    expect(res.status).toBe(500);
+    expect(res.body.success).toBe(false);
+    expect(res.body.error.code).toBe('NDA_GENERATION_FAILED');
+    expect(JSON.stringify(res.body)).not.toContain('/secret/path');
+    expect(dbClientQuery).toHaveBeenCalledWith('ROLLBACK');
+    expect(uploadFilesToR2).not.toHaveBeenCalled();
+  });
+
+  test('rolls back DB and returns NDA_INTEGRITY_FAILED when integrity check fails', async () => {
+    const { app, dbClientQuery, uploadFilesToR2 } = setupIsolatedRegisterApp({
+      integrityError: new Error('Canonical NDA integrity check failed'),
+    });
+
+    const res = await request(app).post('/api/auth/register').send(validPayload);
+
+    expect(res.status).toBe(500);
+    expect(res.body.success).toBe(false);
+    expect(res.body.error.code).toBe('NDA_INTEGRITY_FAILED');
+    expect(dbClientQuery).toHaveBeenCalledWith('ROLLBACK');
+    expect(uploadFilesToR2).not.toHaveBeenCalled();
+  });
+
+  test('rolls back DB and returns NDA_STORAGE_FAILED when R2 upload fails', async () => {
+    const { app, dbClientQuery, deleteFromR2 } = setupIsolatedRegisterApp({
+      r2Error: new Error('R2 AccessDenied'),
+    });
+
+    const res = await request(app).post('/api/auth/register').send(validPayload);
+
+    expect(res.status).toBe(500);
+    expect(res.body.success).toBe(false);
+    expect(res.body.error.code).toBe('NDA_STORAGE_FAILED');
+    expect(dbClientQuery).toHaveBeenCalledWith('ROLLBACK');
+    expect(deleteFromR2).not.toHaveBeenCalled();
+  });
+
+  test('rolls back DB and deletes orphaned R2 PDF when DB audit insert fails after R2 upload', async () => {
+    const { app, dbClientQuery, deleteFromR2 } = setupIsolatedRegisterApp({
+      dbCommitError: new Error('DB connection lost during audit insert'),
+    });
+
+    const res = await request(app).post('/api/auth/register').send(validPayload);
+
+    expect(res.status).toBe(500);
+    expect(res.body.success).toBe(false);
+    expect(res.body.error.code).toBe('SERVER_ERROR');
+    expect(dbClientQuery).toHaveBeenCalledWith('ROLLBACK');
+    expect(deleteFromR2).toHaveBeenCalledTimes(1);
+    expect(deleteFromR2.mock.calls[0][0]).toMatch(/^nda\/nda-999-\d+\.pdf$/);
   });
 });
