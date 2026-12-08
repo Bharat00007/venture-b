@@ -28,6 +28,8 @@ const OPTIONAL_VARS = [
   'PORT',
   'NODE_ENV',
   'TRUST_PROXY',
+  'FRONTEND_APP_URL',
+  'APP_URL',
   'REDIS_URL',
   'R2_PUBLIC_URL',
   'R2_REGION',
@@ -37,6 +39,93 @@ const OPTIONAL_VARS = [
   'SMTP_PASS',
   'SMTP_FROM',
 ];
+
+function isLocalHostname(hostname) {
+  const normalized = String(hostname || '').toLowerCase();
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '[::1]' ||
+    normalized === '0.0.0.0'
+  );
+}
+
+function parseConfiguredFrontendOrigins(rawValue) {
+  return String(rawValue || '')
+    .split(',')
+    .map((entry) => entry.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+/**
+ * Resolves the single primary frontend origin used in user-facing email links.
+ * Supports comma-separated FRONTEND_URL CORS lists without ever concatenating multiple URLs.
+ */
+function getPrimaryFrontendUrl(options = {}) {
+  const isProd = options.isProduction ?? (process.env.NODE_ENV === 'production');
+  const explicitAppUrl = (
+    options.frontendAppUrl ??
+    process.env.FRONTEND_APP_URL ??
+    process.env.APP_URL ??
+    ''
+  ).trim();
+  const rawFrontendUrl = options.frontendUrl ?? process.env.FRONTEND_URL ?? '';
+
+  const candidates = [
+    ...parseConfiguredFrontendOrigins(explicitAppUrl),
+    ...parseConfiguredFrontendOrigins(rawFrontendUrl),
+  ];
+
+  const validOrigins = [];
+  for (const candidate of candidates) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        validOrigins.push({
+          origin: parsed.origin.replace(/\/+$/, ''),
+          protocol: parsed.protocol,
+          isLocal: isLocalHostname(parsed.hostname),
+        });
+      }
+    } catch {
+      // Ignore malformed origin entries
+    }
+  }
+
+  if (isProd) {
+    const prodHttps = validOrigins.find((item) => !item.isLocal && item.protocol === 'https:');
+    if (prodHttps) return prodHttps.origin;
+    const prodAny = validOrigins.find((item) => !item.isLocal);
+    if (prodAny) return prodAny.origin;
+    throw new Error('FRONTEND_URL must include a valid non-localhost production URL.');
+  }
+
+  if (validOrigins.length > 0) {
+    return validOrigins[0].origin;
+  }
+
+  return 'http://localhost:8080';
+}
+
+/**
+ * Builds an absolute frontend URL safely from a path and optional query parameters.
+ */
+function buildFrontendUrl(pathname = '/', queryParams = {}, options = {}) {
+  const base = getPrimaryFrontendUrl(options);
+  const normalizedPath = String(pathname || '/').startsWith('/')
+    ? String(pathname || '/')
+    : `/${pathname}`;
+  const url = new URL(normalizedPath, `${base}/`);
+  if (queryParams && typeof queryParams === 'object') {
+    for (const [key, value] of Object.entries(queryParams)) {
+      if (value !== undefined && value !== null && value !== '') {
+        url.searchParams.set(key, String(value));
+      }
+    }
+  }
+  return url.toString();
+}
 
 /**
  * Validates environment configuration.
@@ -79,6 +168,8 @@ function validateEnv(options = {}) {
     if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
       warnings.push('SMTP configuration is incomplete; transactional emails (NDA, verification) may fail.');
     }
+    // Validate that FRONTEND_URL resolves to a valid non-localhost production origin
+    getPrimaryFrontendUrl({ isProduction: true });
   }
 
   if (warnings.length > 0) {
@@ -120,7 +211,13 @@ function getSanitizedEnvSummary() {
       process.env.R2_ACCOUNT_ID
     ),
     smtpConfigured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
-    frontendUrl: process.env.FRONTEND_URL || 'http://localhost:8080',
+    frontendUrl: (() => {
+      try {
+        return getPrimaryFrontendUrl();
+      } catch {
+        return 'invalid';
+      }
+    })(),
     trustProxy: process.env.TRUST_PROXY || 'default',
   };
 }
@@ -128,6 +225,8 @@ function getSanitizedEnvSummary() {
 module.exports = {
   validateEnv,
   getSanitizedEnvSummary,
+  getPrimaryFrontendUrl,
+  buildFrontendUrl,
   REQUIRED_CORE_VARS,
   REQUIRED_PROD_VARS,
   OPTIONAL_VARS,

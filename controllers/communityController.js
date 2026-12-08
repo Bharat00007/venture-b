@@ -555,8 +555,9 @@ exports.resolveReport = async (req, res) => {
   if (reportedUserId) {
     const userRes = await pool.query(`SELECT email FROM users WHERE id=$1`, [reportedUserId]);
     const email = userRes.rows[0]?.email;
-    const linkToReportedUserProfile = `${process.env.FRONTEND_URL}/profile/${reportedUserId}`;
-    const linkToCommunityDetails = `${process.env.FRONTEND_URL}/community/${communityId}`;
+    const { buildFrontendUrl } = require('../utilities/envConfig');
+    const linkToReportedUserProfile = buildFrontendUrl(`/profile/${reportedUserId}`);
+    const linkToCommunityDetails = buildFrontendUrl(`/community/${communityId}`);
     if (email) {
       const { sendReportWarningEmail } = require('../utilities/emailUtils');
       await sendReportWarningEmail(email, linkToReportedUserProfile, linkToCommunityDetails);
@@ -599,7 +600,8 @@ exports.revokeReport = async (req, res) => {
     if (reportedUserId) {
       const userRes = await pool.query(`SELECT email FROM users WHERE id=$1`, [reportedUserId]);
       const email = userRes.rows[0]?.email;
-      const linkToCommunityDetails = `${process.env.FRONTEND_URL}/community/${communityId}`;
+      const { buildFrontendUrl } = require('../utilities/envConfig');
+      const linkToCommunityDetails = buildFrontendUrl(`/community/${communityId}`);
       if (email) {
         const { sendReportApologyEmail } = require('../utilities/emailUtils');
         await sendReportApologyEmail(email, linkToCommunityDetails);
@@ -629,8 +631,9 @@ exports.warnUser = async (req, res) => {
     // Send warning email
     const userRes = await pool.query(`SELECT email FROM users WHERE id=$1`,  [Number(userId)]);
     const email = userRes.rows[0].email;
-    const linkToCommunityDetails = `${process.env.FRONTEND_URL}/community/${communityId}`;
-    const linkToReportedUserProfile = `${process.env.FRONTEND_URL}/profile/${userId}`;
+    const { buildFrontendUrl } = require('../utilities/envConfig');
+    const linkToCommunityDetails = buildFrontendUrl(`/community/${communityId}`);
+    const linkToReportedUserProfile = buildFrontendUrl(`/profile/${userId}`);
     if (email) {
       const { sendReportWarningEmail } = require('../utilities/emailUtils');
       await sendReportWarningEmail(email, linkToReportedUserProfile, linkToCommunityDetails);

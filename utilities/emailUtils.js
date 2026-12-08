@@ -5,6 +5,7 @@ const generateWelcomeEmail = require('./welcomeEmail');
 const generatePasswordResetEmail = require('./passwordResetEmail');
 const reportWarningEmail = require('./reportWarningEmail');
 const reportApologyEmail = require('./reportApologyEmail');
+const { buildFrontendUrl } = require('./envConfig');
 dotenv.config();
 
 const transporter = nodemailer.createTransport({
@@ -18,18 +19,20 @@ const transporter = nodemailer.createTransport({
 });
 
 async function sendVerificationEmail(email, name, token) {
-  const link = `${process.env.FRONTEND_URL}/verify-email?token=${token}`;
-  const html = generateVerificationEmail({ verificationLink: link , email });
+  const link = buildFrontendUrl('/verify-email', { token });
+  const html = generateVerificationEmail({ verificationLink: link, email });
+  const text = `Welcome to VentureFlock! Please verify your email address by opening this link: ${link}`;
   await transporter.sendMail({
     from: process.env.SMTP_FROM || 'no-reply@ventureflock.com',
     to: email,
     subject: 'Verify your email',
+    text,
     html,
   });
 }
 
 async function sendWelcomeEmail(email, name, ndaData = null) {
-  const platformUrl = `${process.env.FRONTEND_URL}/explore-communities`;
+  const platformUrl = buildFrontendUrl('/explore-communities');
   const html = generateWelcomeEmail({ name , platformUrl , email});
   
   // Prepare attachments if NDA data is provided (can be Buffer or file path)
@@ -67,12 +70,14 @@ async function sendWelcomeEmail(email, name, ndaData = null) {
 }
 
 async function sendPasswordResetEmail(email, token) {
-  const resetLink = `${process.env.FRONTEND_URL}/reset-password?token=${token}`;
-  const html = generatePasswordResetEmail({ email , resetLink });
+  const resetLink = buildFrontendUrl('/reset-password', { token });
+  const html = generatePasswordResetEmail({ email, resetLink });
+  const text = `Reset your VentureFlock password by opening this link: ${resetLink}`;
   await transporter.sendMail({
     from: process.env.SMTP_FROM || 'no-reply@ventureflock.com',
     to: email,
     subject: 'Reset your password',
+    text,
     html,
   });
 }
