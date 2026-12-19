@@ -1,7 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
-const PDFDocument = require(path.join(path.dirname(require.resolve('pdfkit')), 'pdfkit.standalone.js'));
+const pdf = require('html-pdf');
 const pdfParse = require('pdf-parse');
 const {
   CURRENT_NDA_VERSION,
@@ -469,302 +469,53 @@ function generateNdaDocumentHtml(data) {
 }
 
 /**
- * Decodes a data:image/*;base64,... string into a Buffer for PDF embedding.
- * Returns null if missing or invalid.
- */
-function decodeSignatureBuffer(dataUrl) {
-  if (!dataUrl || typeof dataUrl !== 'string') return null;
-  const match = dataUrl.match(/^data:image\/(?:png|jpe?g);base64,([A-Za-z0-9+/=\s]+)$/i);
-  if (!match) return null;
-  try {
-    const buf = Buffer.from(match[1].replace(/\s+/g, ''), 'base64');
-    return buf.length > 0 ? buf : null;
-  } catch {
-    return null;
-  }
-}
-
-function renderSegmentsPdf(doc, segments, options = {}) {
-  const list = segments || [];
-  if (list.length === 0) return;
-  list.forEach((seg, idx) => {
-    const isLast = idx === list.length - 1;
-    doc.font(seg.bold ? 'Times-Bold' : 'Times-Roman');
-    doc.text(seg.text || '', {
-      align: options.align || 'justify',
-      indent: idx === 0 ? (options.indent || 0) : 0,
-      continued: !isLast,
-      lineGap: 2,
-    });
-  });
-  if (options.moveDown !== undefined) {
-    doc.moveDown(options.moveDown);
-  }
-}
-
-function renderV2BodyToPdf(doc, meta) {
-  const nda = CANONICAL_NDA_V2;
-  const resolvedName = meta.signerName && meta.signerName.trim()
-    ? meta.signerName.trim()
-    : nda.disclosingPartyTemplate.namePlaceholder;
-  const resolvedAddress = meta.address && meta.address.trim()
-    ? meta.address.trim()
-    : nda.disclosingPartyTemplate.addressPlaceholder;
-
-  doc.font('Times-Bold').fontSize(14).fillColor('#000000')
-    .text(nda.title, { align: 'center' });
-  doc.moveDown(0.8);
-
-  doc.fontSize(11).fillColor('#111111');
-  if (nda.preamble && nda.preamble.length > 0) {
-    renderSegmentsPdf(doc, nda.preamble, { moveDown: 0.6 });
-  }
-
-  for (const line of nda.receivingParty) {
-    renderSegmentsPdf(doc, line.segments, { moveDown: 0.15 });
-  }
-  doc.moveDown(0.35);
-
-  doc.font('Times-Bold').text('AND', { align: 'left' });
-  doc.moveDown(0.35);
-
-  doc.font('Times-Bold').text(`${nda.disclosingPartyTemplate.prefix}${resolvedName}`, { continued: true });
-  doc.font('Times-Roman').text(nda.disclosingPartyTemplate.line1Suffix);
-  doc.font('Times-Roman').text(`${nda.disclosingPartyTemplate.line2Prefix}${resolvedAddress}${nda.disclosingPartyTemplate.line2Suffix}`);
-  renderSegmentsPdf(doc, nda.disclosingPartyTemplate.line3);
-  doc.font('Times-Roman').text(nda.disclosingPartyTemplate.line4);
-  doc.moveDown(0.5);
-
-  renderSegmentsPdf(doc, nda.partiesCollective, { moveDown: 0.7 });
-
-  for (const clause of nda.clauses) {
-    if (doc.y > doc.page.height - doc.page.margins.bottom - 70) {
-      doc.addPage();
-    }
-    doc.font('Times-Bold').fontSize(11).fillColor('#000000')
-      .text(clause.heading, { align: 'left' });
-    doc.moveDown(0.2);
-    doc.font('Times-Roman').fontSize(11).fillColor('#111111');
-
-    for (const block of clause.blocks) {
-      if (block.type === 'paragraph') {
-        renderSegmentsPdf(doc, block.segments, { moveDown: 0.35 });
-      } else if (block.type === 'bullets') {
-        for (const itemSegments of block.items) {
-          const itemWithBullet = [{ text: '•  ', bold: false }, ...itemSegments];
-          const savedX = doc.x;
-          doc.x = doc.page.margins.left + 16;
-          renderSegmentsPdf(doc, itemWithBullet, { moveDown: 0.2 });
-          doc.x = savedX;
-        }
-        doc.moveDown(0.2);
-      } else if (block.type === 'roman' || block.type === 'alpha') {
-        for (const item of block.items) {
-          const itemWithMarker = [{ text: `${item.marker} `, bold: false }, ...item.segments];
-          const savedX = doc.x;
-          doc.x = doc.page.margins.left + 16;
-          renderSegmentsPdf(doc, itemWithMarker, { moveDown: 0.2 });
-          doc.x = savedX;
-        }
-        doc.moveDown(0.2);
-      }
-    }
-    doc.moveDown(0.25);
-  }
-}
-
-function renderLegacyV1BodyToPdf(doc, data, meta) {
-  const html = generateLegacyV1NdaHtml(data, meta);
-  const bodyMatch = html.match(/<body>([\s\S]*?)<!-- Execution & Signature/i);
-  const bodyHtml = bodyMatch ? bodyMatch[1] : html;
-  const plainText = bodyHtml
-    .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, '\n$1\n\n')
-    .replace(/<div class="section-title"[^>]*>([\s\S]*?)<\/div>/gi, '\n$1\n')
-    .replace(/<\/(p|li|div|br)\s*>/gi, '\n')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#039;/g, "'")
-    .replace(/&mdash;/g, '—')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-
-  doc.font('Times-Roman').fontSize(11).fillColor('#111111')
-    .text(plainText, { align: 'justify', lineGap: 2 });
-  doc.moveDown(0.6);
-}
-
-function renderSignatureAndAuditToPdf(doc, meta) {
-  const displayedIpAddress = meta.ipVerified
-    ? meta.ipAddress
-    : `Local development (${meta.ipAddress} — public IP unavailable)`;
-
-  if (doc.y > doc.page.height - doc.page.margins.bottom - 260) {
-    doc.addPage();
-  }
-
-  const left = doc.page.margins.left;
-  const contentWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
-
-  doc.moveDown(0.5);
-  const cardTop = doc.y;
-  doc.font('Times-Bold').fontSize(10.5).fillColor('#000000')
-    .text('User (Disclosing Party) Signature', left + 10, cardTop + 8);
-
-  const sigBuf = decodeSignatureBuffer(meta.safeSignatureSrc);
-  let afterSigY = doc.y + 8;
-  if (sigBuf) {
-    try {
-      doc.image(sigBuf, left + 10, afterSigY, { fit: [220, 48] });
-      afterSigY += 54;
-    } catch {
-      doc.font('Times-Italic').fontSize(10).fillColor('#555555')
-        .text(`[Digitally Signed: ${meta.signerName}]`, left + 10, afterSigY);
-      afterSigY = doc.y + 10;
-    }
-  } else {
-    doc.font('Times-Italic').fontSize(10).fillColor('#555555')
-      .text(`[Digitally Signed: ${meta.signerName}]`, left + 10, afterSigY);
-    afterSigY = doc.y + 10;
-  }
-
-  doc.moveTo(left + 10, afterSigY).lineTo(left + contentWidth - 10, afterSigY)
-    .strokeColor('#333333').lineWidth(0.75).stroke();
-
-  doc.y = afterSigY + 6;
-  doc.fontSize(9.5).fillColor('#111111');
-  doc.font('Times-Bold').text('Signature: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(`Digital Signature (${meta.formattedMethod})`);
-  doc.font('Times-Bold').text('Name: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(meta.signerName);
-  doc.font('Times-Bold').text('Email: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(meta.email);
-  doc.font('Times-Bold').text('Contact No.: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(meta.contactNo);
-  doc.font('Times-Bold').text('Date: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(`${meta.signedAt} ${meta.signedTime}`);
-
-  const cardBottom = doc.y + 10;
-  doc.rect(left, cardTop, contentWidth, cardBottom - cardTop)
-    .strokeColor('#999999').lineWidth(0.75).stroke();
-
-  doc.y = cardBottom + 14;
-  if (doc.y > doc.page.height - doc.page.margins.bottom - 140) {
-    doc.addPage();
-  }
-
-  const auditTop = doc.y;
-  doc.font('Times-Bold').fontSize(9).fillColor('#075985')
-    .text('DIGITAL EXECUTION VERIFICATION & SECURITY CERTIFICATE', left + 10, auditTop + 8);
-  doc.moveDown(0.25);
-
-  doc.fontSize(8.5).fillColor('#0369a1');
-  doc.font('Times-Bold').text('Signed by: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(`${meta.signerName}    `, { continued: true })
-    .font('Times-Bold').text('Signing Method: ', { continued: true })
-    .font('Times-Roman').text(meta.formattedMethod);
-  doc.font('Times-Bold').text('Email: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(`${meta.email}    `, { continued: true })
-    .font('Times-Bold').text('IP Address: ', { continued: true })
-    .font('Times-Roman').text(displayedIpAddress);
-  doc.font('Times-Bold').text('Date & Time: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(`${meta.signedAt} ${meta.signedTime}`);
-
-  doc.moveDown(0.4);
-  doc.font('Times-Bold').fontSize(9).fillColor('#075985')
-    .text('NDA VALIDITY', left + 10, doc.y);
-  doc.fontSize(8.5).fillColor('#0369a1');
-  doc.font('Times-Bold').text('Agreement Signed On: ', left + 10, doc.y, { continued: true })
-    .font('Times-Roman').text(`${meta.signedDisplayDate}    `, { continued: true })
-    .font('Times-Bold').text('Valid Until: ', { continued: true })
-    .font('Times-Roman').text(meta.validUntilDisplayDate);
-
-  const auditBottom = doc.y + 10;
-  doc.rect(left, auditTop, contentWidth, auditBottom - auditTop)
-    .strokeColor('#0284c7').lineWidth(0.75).stroke();
-  doc.x = left;
-}
-
-/**
- * Creates the signed NDA PDF file using pure-JS PDFKit (no PhantomJS / native browser binaries).
+ * Creates the signed NDA PDF file.
  */
 function createSignedNdaPdf(data, localFilePath) {
   return new Promise((resolve, reject) => {
-    let meta;
-    let documentVersion;
-    try {
-      meta = resolveSignatureMeta(data);
-      documentVersion = data.documentVersion || CURRENT_NDA_VERSION;
-      if (documentVersion !== 'v1.0' && documentVersion !== 'v2.0') {
-        throw new Error(`Unsupported NDA document version: ${documentVersion}`);
-      }
-    } catch (prepErr) {
-      return reject(prepErr);
-    }
-
-    const doc = new PDFDocument({
-      size: 'A4',
-      margins: { top: 45, right: 45, bottom: 45, left: 45 },
-      info: {
-        Title: 'Non-Disclosure Agreement - VentureFlock',
-        Author: 'VentureFlock',
+    const html = generateNdaDocumentHtml(data);
+    const pdfOptions = {
+      format: 'A4',
+      timeout: 30000,
+      border: {
+        top: '15mm',
+        right: '15mm',
+        bottom: '15mm',
+        left: '15mm',
       },
-    });
-
-    const outStream = fs.createWriteStream(localFilePath);
-    let settled = false;
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
     };
 
-    outStream.on('error', (err) => fail(new Error(`PDF write failed: ${err.message || err}`)));
-    doc.on('error', (err) => fail(new Error(`PDF rendering failed: ${err.message || err}`)));
-
-    outStream.on('finish', () => {
-      if (settled) return;
-      try {
-        if (!fs.existsSync(localFilePath)) {
-          return fail(new Error('PDF rendering completed but output file was not created.'));
-        }
-        const stats = fs.statSync(localFilePath);
-        if (stats.size < 5) {
-          return fail(new Error('Generated PDF file is empty or truncated.'));
-        }
-        const header = Buffer.alloc(5);
-        const fd = fs.openSync(localFilePath, 'r');
-        try {
-          fs.readSync(fd, header, 0, 5, 0);
-        } finally {
-          fs.closeSync(fd);
-        }
-        if (header.toString('ascii') !== '%PDF-') {
-          return fail(new Error('Generated file is not a valid PDF document.'));
-        }
-        settled = true;
-        resolve(localFilePath);
-      } catch (verifyErr) {
-        fail(verifyErr);
-      }
-    });
-
-    doc.pipe(outStream);
-    try {
-      if (documentVersion === 'v1.0') {
-        renderLegacyV1BodyToPdf(doc, data, meta);
-      } else {
-        renderV2BodyToPdf(doc, meta);
-      }
-      renderSignatureAndAuditToPdf(doc, meta);
-      doc.end();
-    } catch (renderErr) {
-      outStream.destroy();
-      fail(new Error(`PDF rendering failed: ${renderErr.message || renderErr}`));
+    // PhantomJS 2.1.1 fails on OpenSSL 3 (Ubuntu 22.04/24.04) unless OPENSSL_CONF=/dev/null
+    if (process.platform === 'linux' && !process.env.OPENSSL_CONF) {
+      pdfOptions.childProcessOptions = {
+        env: { ...process.env, OPENSSL_CONF: '/dev/null' },
+      };
     }
+
+    pdf.create(html, pdfOptions).toFile(localFilePath, (err, res) => {
+      if (err) {
+        return reject(new Error(`PDF rendering failed: ${err.message || err}`));
+      }
+      const targetPath = (res && res.filename) || localFilePath;
+      if (!fs.existsSync(targetPath)) {
+        return reject(new Error('PDF rendering completed but output file was not created.'));
+      }
+      const stats = fs.statSync(targetPath);
+      if (stats.size < 5) {
+        return reject(new Error('Generated PDF file is empty or truncated.'));
+      }
+      const header = Buffer.alloc(5);
+      const fd = fs.openSync(targetPath, 'r');
+      try {
+        fs.readSync(fd, header, 0, 5, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (header.toString('ascii') !== '%PDF-') {
+        return reject(new Error('Generated file is not a valid PDF document.'));
+      }
+      resolve(targetPath);
+    });
   });
 }
 

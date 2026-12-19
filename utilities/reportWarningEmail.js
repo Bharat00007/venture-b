@@ -76,7 +76,7 @@ const reportWarningEmail = (email, URLToProfile, URLToCommunityDetails) => {
                 <p style="margin:0 0 8px;"><strong>Stay mindful,</strong><br>— The VentureFlock Moderation Team</p>
                 <p style="margin:8px 0;">Need help? Contact us at <a href="mailto:support@ventureflock.com" style="color:#6366f1; text-decoration:none;">support@ventureflock.com</a></p>
                 <p style="margin:8px 0;">This email was sent to ${email} </p>
-                <p style="margin-top:16px; font-size:13px; color:#6b7280;">© 2024 <span style="color:#7c3aed;">Venture</span><span style="color:#000000;">Flock</span>. All rights reserved.</p>
+                <p style="margin-top:16px; font-size:13px; color:#6b7280;">© 2026 <span style="color:#7c3aed;">Venture</span><span style="color:#000000;">Flock</span>. All rights reserved.</p>
                 </td>
             </tr>
 

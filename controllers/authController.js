@@ -3,7 +3,7 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
+const pdf = require('html-pdf');
 const pool = require('../db'); // Assuming you have a db.js file for database connection
 const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
 const { generateAccessToken, generateRefreshToken, verifyRefreshToken, generateEmailToken, generatePasswordResetToken } = require('../utilities/tokenUtils');
@@ -315,22 +315,6 @@ exports.register = async (req, res) => {
         });
       }
 
-      const correlationId = crypto.randomUUID();
-      const logStage = (stage, status, details = {}) => {
-        const entry = {
-          correlationId,
-          userId: user.id,
-          stage,
-          status,
-          ...details,
-        };
-        if (status === 'failed') {
-          console.error('[NDA_REGISTRATION]', JSON.stringify(entry));
-        } else {
-          console.log('[NDA_REGISTRATION]', JSON.stringify(entry));
-        }
-      };
-
       const persistedValidity = buildNdaValidityMetadata(
         user.nda_signed_at || initialValidity.signedAtDate,
         user.nda_valid_until || initialValidity.validUntilDate
@@ -375,12 +359,6 @@ exports.register = async (req, res) => {
       };
 
       // 1. Generate full signed NDA PDF with authoritative DB-persisted timestamps, 2-year validity, and IP
-      const genStart = Date.now();
-      logStage('GENERATE_NDA_PDF', 'started', {
-        signatureMethod: normalizedSignatureMethod,
-        signatureBytes: signatureBuffer ? signatureBuffer.length : 0,
-        documentVersion: requestedNdaVersion,
-      });
       try {
         await createSignedNdaPdf({
           signerName: trimmedNdaSignedName,
@@ -397,17 +375,7 @@ exports.register = async (req, res) => {
           signatureImage: safeSignatureSrc,
           documentVersion: requestedNdaVersion,
         }, localFile);
-        const pdfSize = fs.existsSync(localFile) ? fs.statSync(localFile).size : 0;
-        logStage('GENERATE_NDA_PDF', 'completed', {
-          durationMs: Date.now() - genStart,
-          pdfBytes: pdfSize,
-        });
       } catch (genError) {
-        logStage('GENERATE_NDA_PDF', 'failed', {
-          durationMs: Date.now() - genStart,
-          errorCode: genError.code || 'NDA_GENERATION_FAILED',
-          errorMessage: genError.message,
-        });
         console.error('❌ NDA PDF Generation Failed:', genError);
         await rollbackRegistration();
         return res.status(500).json({
@@ -419,8 +387,6 @@ exports.register = async (req, res) => {
       }
 
       // 2. Perform Content Integrity Verification against the canonical NDA version & certificate metadata
-      const verifyStart = Date.now();
-      logStage('VERIFY_NDA_INTEGRITY', 'started', { documentVersion: requestedNdaVersion });
       try {
         const verification = await verifyNdaPdfIntegrity(localFile, {
           documentVersion: requestedNdaVersion,
@@ -430,16 +396,8 @@ exports.register = async (req, res) => {
           expectedValidUntilDisplayDate: persistedValidity.validUntilDisplayDate,
           expectedIpAddress: detectedIp,
         });
-        logStage('VERIFY_NDA_INTEGRITY', 'completed', {
-          durationMs: Date.now() - verifyStart,
-          message: verification.message,
-        });
+        console.log('✓ NDA Content Integrity Verified:', verification.message);
       } catch (integrityError) {
-        logStage('VERIFY_NDA_INTEGRITY', 'failed', {
-          durationMs: Date.now() - verifyStart,
-          errorCode: integrityError.code || 'NDA_INTEGRITY_FAILED',
-          errorMessage: integrityError.message,
-        });
         console.error('❌ NDA Content Integrity Check Failed:', integrityError);
         await rollbackRegistration();
         return res.status(500).json({
@@ -451,24 +409,13 @@ exports.register = async (req, res) => {
       }
 
       // 3. Read into memory for email attachment and upload to Cloudflare R2
-      const uploadStart = Date.now();
-      logStage('UPLOAD_NDA_TO_R2', 'started', { r2ObjectKey });
       try {
         if (fs.existsSync(localFile)) {
           ndaBuffer = fs.readFileSync(localFile);
         }
         ndaDocumentUrl = await uploadFilesToR2(localFile, r2ObjectKey, 'application/pdf');
         uploadedR2Key = r2ObjectKey;
-        logStage('UPLOAD_NDA_TO_R2', 'completed', {
-          durationMs: Date.now() - uploadStart,
-          pdfBytes: ndaBuffer ? ndaBuffer.length : 0,
-        });
       } catch (storageError) {
-        logStage('UPLOAD_NDA_TO_R2', 'failed', {
-          durationMs: Date.now() - uploadStart,
-          errorCode: storageError.code || 'NDA_STORAGE_FAILED',
-          errorMessage: storageError.message,
-        });
         console.error('❌ NDA Document Storage Failed:', storageError);
         await rollbackRegistration();
         return res.status(500).json({
@@ -480,8 +427,6 @@ exports.register = async (req, res) => {
       }
 
       // 4. Persist NDA URL and audit trail atomically inside the DB transaction
-      const dbCommitStart = Date.now();
-      logStage('PERSIST_NDA_AND_COMMIT', 'started');
       try {
         await dbClient.query(
           `UPDATE users SET nda_document_url = $1 WHERE id = $2`,
@@ -511,15 +456,7 @@ exports.register = async (req, res) => {
 
         await dbClient.query('COMMIT');
         transactionCommitted = true;
-        logStage('PERSIST_NDA_AND_COMMIT', 'completed', {
-          durationMs: Date.now() - dbCommitStart,
-        });
       } catch (dbCommitError) {
-        logStage('PERSIST_NDA_AND_COMMIT', 'failed', {
-          durationMs: Date.now() - dbCommitStart,
-          errorCode: dbCommitError.code || 'DB_COMMIT_FAILED',
-          errorMessage: dbCommitError.message,
-        });
         await rollbackRegistration();
         throw dbCommitError;
       }

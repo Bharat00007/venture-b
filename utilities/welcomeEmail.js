@@ -303,7 +303,7 @@ const generateWelcomeEmail = ({ name, platformUrl, email }) => `
         This email was sent to ${email}
       </p>
       <p class="footer-text" style="margin-top: 20px;">
-        © 2024 <span style="color:#7c3aed;">Venture</span><span style="color:#000000;">Flock</span>. All rights reserved.
+        © 2026 <span style="color:#7c3aed;">Venture</span><span style="color:#000000;">Flock</span>. All rights reserved.
       </p>
     </div>
 
