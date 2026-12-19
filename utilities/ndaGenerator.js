@@ -1,8 +1,9 @@
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
-const pdf = require('html-pdf');
+const { Worker } = require('worker_threads');
 const pdfParse = require('pdf-parse');
+const { toPrintableText } = require('./printableText');
 const {
   CURRENT_NDA_VERSION,
   CANONICAL_NDA_V2,
@@ -468,55 +469,45 @@ function generateNdaDocumentHtml(data) {
   throw new Error(`Unsupported NDA document version: ${documentVersion}`);
 }
 
-/**
- * Creates the signed NDA PDF file.
- */
-function createSignedNdaPdf(data, localFilePath) {
+const PDF_TIMEOUT_MS = 30000;
+
+/** Renders the PDF in a worker thread. Any failure in there rejects; it cannot take the server down. */
+function renderPdfInWorker(html, meta) {
   return new Promise((resolve, reject) => {
-    const html = generateNdaDocumentHtml(data);
-    const pdfOptions = {
-      format: 'A4',
-      timeout: 30000,
-      border: {
-        top: '15mm',
-        right: '15mm',
-        bottom: '15mm',
-        left: '15mm',
-      },
-    };
-
-    // PhantomJS 2.1.1 fails on OpenSSL 3 (Ubuntu 22.04/24.04) unless OPENSSL_CONF=/dev/null
-    if (process.platform === 'linux' && !process.env.OPENSSL_CONF) {
-      pdfOptions.childProcessOptions = {
-        env: { ...process.env, OPENSSL_CONF: '/dev/null' },
-      };
-    }
-
-    pdf.create(html, pdfOptions).toFile(localFilePath, (err, res) => {
-      if (err) {
-        return reject(new Error(`PDF rendering failed: ${err.message || err}`));
-      }
-      const targetPath = (res && res.filename) || localFilePath;
-      if (!fs.existsSync(targetPath)) {
-        return reject(new Error('PDF rendering completed but output file was not created.'));
-      }
-      const stats = fs.statSync(targetPath);
-      if (stats.size < 5) {
-        return reject(new Error('Generated PDF file is empty or truncated.'));
-      }
-      const header = Buffer.alloc(5);
-      const fd = fs.openSync(targetPath, 'r');
-      try {
-        fs.readSync(fd, header, 0, 5, 0);
-      } finally {
-        fs.closeSync(fd);
-      }
-      if (header.toString('ascii') !== '%PDF-') {
-        return reject(new Error('Generated file is not a valid PDF document.'));
-      }
-      resolve(targetPath);
+    const worker = new Worker(path.join(__dirname, 'ndaPdfWorker.js'), { workerData: { html, meta } });
+    const timeout = setTimeout(() => {
+      reject(new Error(`no result after ${PDF_TIMEOUT_MS / 1000} seconds`));
+      worker.terminate();
+    }, PDF_TIMEOUT_MS);
+    worker.once('message', (pdf) => resolve(Buffer.from(pdf)));
+    worker.once('error', reject);
+    worker.once('exit', (code) => {
+      clearTimeout(timeout);
+      reject(new Error(`worker stopped with code ${code}`)); // no effect after a result
     });
   });
+}
+
+/**
+ * Creates the signed NDA PDF file. Resolves with its path once it is completely written.
+ */
+async function createSignedNdaPdf(data, localFilePath) {
+  const html = generateNdaDocumentHtml(data);
+  let pdfBuffer;
+  try {
+    pdfBuffer = await renderPdfInWorker(html, resolveSignatureMeta(data));
+  } catch (err) {
+    // Enough to diagnose a server-specific problem from the log, without personal data
+    throw new Error(
+      `PDF rendering failed (node ${process.version}, ${process.platform}/${process.arch}): ${err.message}`,
+      { cause: err }
+    );
+  }
+  if (pdfBuffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+    throw new Error('Generated file is not a valid PDF document.');
+  }
+  await fs.promises.writeFile(localFilePath, pdfBuffer);
+  return localFilePath;
 }
 
 function normalizeTextForIntegrity(text) {
@@ -665,8 +656,9 @@ async function verifyNdaPdfIntegrity(pdfFilePath, optionsOrDocxPath) {
   }
 
   const expectedLines = getCanonicalV2VerificationLines({
-    signerName: options.signerName,
-    address: options.address,
+    // as the PDF prints them
+    signerName: options.signerName && toPrintableText(options.signerName),
+    address: options.address && toPrintableText(options.address),
   });
 
   // If signer metadata wasn't supplied to verifier, skip lines holding the substituted party identity

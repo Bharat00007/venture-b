@@ -5,6 +5,10 @@ function init(io) {
   ioInstance = io;
 }
 
+function getIO() {
+  return ioInstance;
+}
+
 function registerOnlineUser(userId, socketId) {
   onlineUsers[userId] = socketId;
 }
@@ -26,4 +30,4 @@ function sendNotificationToUser(userId, payload) {
   }
 }
 
-module.exports = { init, registerOnlineUser, unregisterOnlineUser, sendNotificationToUser };
+module.exports = { init, getIO, registerOnlineUser, unregisterOnlineUser, sendNotificationToUser };

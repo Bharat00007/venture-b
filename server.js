@@ -24,6 +24,8 @@ const adminRoutes = require('./routes/adminRoutes');
 const { redisClient, connectRedis } = require('./redis/redisClient');
 const { createSubscriber } = require('./redis/pubsub');
 const { setupChatHandlers } = require('./socket/chatHandler');
+const { CHAT_EVENTS_CHANNEL, communityKey, dispatchChatEvent } = require('./socket/chatEvents');
+const { startChatroomCleanup } = require('./jobs/chatroomCleanup');
 const { Server } = require('socket.io');
 
 const allowedOrigins = [
@@ -84,6 +86,7 @@ app.use(cors({
   credentials: true,
   methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
+  maxAge: 7200, // without it browsers repeat the preflight request every few seconds
 }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
@@ -135,21 +138,11 @@ const startServer = async () => {
     await subscriber.connect();
 
     // 3. Setup Redis Pub/Sub channels
-    await subscriber.pSubscribe('community:*:channel', (message, channel) => {
-      const match = channel.match(/^community:(.+):channel$/);
-      if (match) {
-        const communityId = match[1];
-        io.to(communityId).emit('newMessage', JSON.parse(message));
-      }
-    });
-
-    await subscriber.pSubscribe('community:*:chatroom:*:channel', (message, channel) => {
-      const match = channel.match(/^community:(.+):chatroom:(.+):channel$/);
-      if (match) {
-        const communityId = match[1];
-        const chatroom = match[2];
-        const roomKey = `community:${communityId}:chatroom:${chatroom}`;
-        io.to(roomKey).emit('newMessage', JSON.parse(message));
+    await subscriber.subscribe(CHAT_EVENTS_CHANNEL, (message) => {
+      try {
+        dispatchChatEvent(JSON.parse(message));
+      } catch (err) {
+        console.error('Error handling chat event', err);
       }
     });
 
@@ -159,7 +152,7 @@ const startServer = async () => {
         if (!match) return;
         const communityId = match[1];
         const payload = JSON.parse(message);
-        io.to(communityId).emit('userStatus', { userId: payload.userId, status: payload.status });
+        io.to(communityKey(communityId)).emit('userStatus', { userId: payload.userId, status: payload.status });
       } catch (err) {
         console.error('Error handling presence message', err);
       }
@@ -173,7 +166,10 @@ const startServer = async () => {
       console.log('✓ Database connection verified.');
     }
 
-    // 5. Start HTTP server
+    // 5. Archive and purge deleted chat rooms in the background
+    startChatroomCleanup();
+
+    // 6. Start HTTP server
     const PORT = process.env.PORT || 5000;
     server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
   } catch (err) {

@@ -1,6 +1,18 @@
 const pool = require('../db');
 const uploadFileToR2 = require('../utilities/uploadFilesToR2'); // Assuming you have a utility to handle R2 uploads
 const path = require('path');
+const { retryOnConflict } = require('../utilities/transaction');
+const { parseId, setLike } = require('../utilities/likes');
+
+// What the viewer ($1) did with each post. Every post list returns both, so that
+// all views show the same state.
+const VIEWER_STATE = `
+        EXISTS (
+          SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1
+        ) AS liked,
+        EXISTS (
+          SELECT 1 FROM post_bookmarks WHERE post_bookmarks.post_id = posts.id AND post_bookmarks.user_id = $1
+        ) AS bookmarked`;
 
 exports.createPost = async (req, res) => {
   const { title, description: content, tags, type } = req.body;
@@ -164,60 +176,51 @@ exports.hasUserLiked = async (req, res) => {
   }
 };
 
+async function notifyPostLiked(post, postId, userId) {
+  try {
+    const actorRes = await pool.query('SELECT username FROM users WHERE id = $1', [userId]);
+    const actorName = actorRes.rows[0]?.username || 'Someone';
+
+    const { isAllowedByPreferences } = require('../utilities/notificationUtils');
+    if (!await isAllowedByPreferences(post.author_id, 'like')) return;
+    const text = `${actorName} liked your post "${post.title}"`;
+    await pool.query(
+      `INSERT INTO notifications (user_id, actor_id, type, text, post_id, read, timestamp)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
+      [
+        post.author_id, // recipient
+        userId,         // actor
+        'like',
+        text,
+        postId,
+        false
+      ]
+    );
+    const { sendNotificationToUser } = require('../socket/socketManager');
+    sendNotificationToUser(post.author_id, { type: 'like', text, link: String(postId) });
+  } catch (err) {
+    console.error('Error notifying author about like:', err);
+  }
+}
+
+/**
+ * Likes or unlikes a post. With { liked: true | false } in the body the request sets
+ * that state and is safe to repeat; without it, it toggles.
+ */
 exports.toggleLike = async (req, res) => {
-  const { postId } = req.params;
+  const postId = parseId(req.params.postId);
   const userId = req.user.userId;
+  if (!postId) return res.status(404).json({ message: 'Post not found' });
 
   try {
-    // Check if user already liked the post
-    const existingLike = await pool.query('SELECT * FROM post_likes WHERE post_id = $1 AND user_id = $2', [postId, userId]);
+    const result = await setLike('post', postId, userId, req.body?.liked);
+    if (!result) return res.status(404).json({ message: 'Post not found' });
+    const { liked, changed, item: post } = result;
 
-    if (existingLike.rows.length > 0) {
-      // User already liked -> unlike
-      await pool.query('DELETE FROM post_likes WHERE post_id = $1 AND user_id = $2', [postId, userId]);
-      await pool.query('UPDATE posts SET likes = likes - 1 WHERE id = $1', [postId]);
+    res.json({ liked, likes: post.likes });
 
-      const likeCount = await pool.query('SELECT likes FROM posts WHERE id = $1', [postId]);
-      return res.json({ liked: false, likes: likeCount.rows[0].likes});
-    } else {
-      // User has not liked -> like
-      await pool.query('INSERT INTO post_likes (post_id, user_id) VALUES ($1, $2)', [postId, userId]);
-      await pool.query('UPDATE posts SET likes = likes + 1 WHERE id = $1', [postId]);
-
-      // Get post author
-      const postRes = await pool.query('SELECT author_id, title FROM posts WHERE id = $1', [postId]);
-      const post = postRes.rows[0];
-
-      // Only notify if the liker is not the author
-      if (post && post.author_id !== userId) {
-        // After confirming the like, before inserting the notification:
-        const actorRes = await pool.query('SELECT username FROM users WHERE id = $1', [userId]);
-        const actorName = actorRes.rows[0]?.username || 'Someone';
-
-        const { isAllowedByPreferences } = require('../utilities/notificationUtils');
-        if (await isAllowedByPreferences(post.author_id, 'like')) {
-          await pool.query(
-            `INSERT INTO notifications (user_id, actor_id, type, text, post_id, read, timestamp)
-             VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
-            [
-              post.author_id, // recipient
-              userId,         // actor
-              'like',
-              `${actorName} liked your post "${post.title}"`,
-              postId,
-              false
-            ]
-          );
-          const { sendNotificationToUser } = require('../socket/socketManager');
-          sendNotificationToUser(post.author_id, { type: 'like', text: `${actorName} liked your post "${post.title}"`, link: postId });
-        }
-      }
-
-      // Get updated like count
-      const likeCountRes = await pool.query('SELECT likes FROM posts WHERE id = $1', [postId]);
-
-      return res.json({ liked: true, likes: likeCountRes.rows[0].likes });
-    }
+    // Only notify about a new like, and not about liking one's own post. The response is not held up for it.
+    if (liked && changed && post.author_id !== userId) notifyPostLiked(post, postId, userId);
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: 'Server error' });
@@ -231,13 +234,7 @@ exports.getAllPosts = async (req, res) => {
       SELECT 
         posts.*, 
         COALESCE(NULLIF(TRIM(users.full_name), ''), users.username) AS author_name, 
-        users.avatar_url AS author_avatar,
-        EXISTS (
-          SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1
-        ) AS liked,
-        EXISTS (
-          SELECT 1 FROM post_bookmarks WHERE post_bookmarks.post_id = posts.id AND post_bookmarks.user_id = $1
-        ) AS bookmarked
+        users.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM posts
       LEFT JOIN users ON posts.author_id = users.id
       ORDER BY posts.timestamp DESC
@@ -250,32 +247,31 @@ exports.getAllPosts = async (req, res) => {
   }
 };
 
+/** Same contract as toggleLike, with { bookmarked: true | false }. */
 exports.toggleBookmark = async (req, res) => {
-  const { postId } = req.params;
+  const postId = parseId(req.params.postId);
   const userId = req.user.userId;
+  if (!postId) return res.status(404).json({ message: 'Post not found' });
+
+  const remove = () => pool.query('DELETE FROM post_bookmarks WHERE post_id = $1 AND user_id = $2', [postId, userId]);
+  const add = () => pool.query(
+    `WITH added AS (
+       INSERT INTO post_bookmarks (post_id, user_id) SELECT id, $2 FROM posts WHERE id = $1
+       ON CONFLICT (post_id, user_id) DO NOTHING
+     )
+     SELECT 1 FROM posts WHERE id = $1`,
+    [postId, userId]
+  );
 
   try {
-    // Check if user already bookmarked the post
-    const existingBookmark = await pool.query(
-      'SELECT * FROM post_bookmarks WHERE post_id = $1 AND user_id = $2',
-      [postId, userId]
-    );
+    let { bookmarked } = req.body || {};
+    if (typeof bookmarked !== 'boolean') bookmarked = (await retryOnConflict(remove)).rowCount === 0;
+    else if (!bookmarked) await retryOnConflict(remove);
 
-    if (existingBookmark.rows.length > 0) {
-      // Already bookmarked -> remove bookmark
-      await pool.query(
-        'DELETE FROM post_bookmarks WHERE post_id = $1 AND user_id = $2',
-        [postId, userId]
-      );
-      return res.json({ bookmarked: false });
-    } else {
-      // Not bookmarked -> add bookmark
-      await pool.query(
-        'INSERT INTO post_bookmarks (post_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
-        [postId, userId]
-      );
-      return res.json({ bookmarked: true });
+    if (bookmarked && !(await retryOnConflict(add)).rowCount) {
+      return res.status(404).json({ message: 'Post not found' });
     }
+    res.json({ bookmarked });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: 'Failed to toggle bookmark' });
@@ -290,10 +286,7 @@ exports.getMyPosts = async (req, res) => {
         posts.*, 
         users.username AS author_name, 
         -- author_email omitted for security
-        users.avatar_url AS author_avatar,
-        EXISTS (
-          SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1
-        ) AS liked
+        users.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM posts
       LEFT JOIN users ON posts.author_id = users.id
       WHERE posts.author_id = $1
@@ -313,9 +306,7 @@ exports.getCommentedPosts = async (req, res) => {
       SELECT DISTINCT 
         posts.*, 
         users.username AS author_name, 
-        EXISTS (
-          SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1
-        ) AS liked
+${VIEWER_STATE}
       FROM comments
       JOIN posts ON comments.post_id = posts.id
       LEFT JOIN users ON posts.author_id = users.id
@@ -335,8 +326,7 @@ exports.getLikedPosts = async (req, res) => {
     const posts = await pool.query(`
       SELECT 
         posts.*, 
-        users.username AS author_name, 
-        TRUE AS liked
+        users.username AS author_name,${VIEWER_STATE}
       FROM post_likes
       JOIN posts ON post_likes.post_id = posts.id
       LEFT JOIN users ON posts.author_id = users.id
@@ -355,10 +345,7 @@ exports.getBookmarks = async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT posts.*, users.username AS author_name, 
-       users.avatar_url AS author_avatar,
-        EXISTS (
-          SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1
-        ) AS liked
+       users.avatar_url AS author_avatar,${VIEWER_STATE}
        FROM post_bookmarks
        JOIN posts ON post_bookmarks.post_id = posts.id
        LEFT JOIN users ON posts.author_id = users.id
@@ -421,7 +408,7 @@ exports.incrementViewCount = async (req, res) => {
 exports.getPostById = async (req, res) => {
   const { postId } = req.params;
   try {
-    const result = await pool.query(`SELECT * FROM posts WHERE id = $1`, [postId]);
+    const result = await pool.query(`SELECT posts.*,${VIEWER_STATE} FROM posts WHERE id = $2`, [req.user.userId, postId]);
 
     if (result.rowCount === 0) {
       return res.status(404).json({ error: 'Post not found' });
@@ -440,19 +427,16 @@ exports.getUserPostViews = async (req, res) => {
     const result = await pool.query(
       `
       SELECT 
-        p.*, 
+        posts.*, 
         pv.timestamp AS viewed_at,
         u.id AS author_id,
         u.username AS author_name,
-        u.avatar_url AS author_avatar,
-        CASE WHEN pl.user_id IS NULL THEN FALSE ELSE TRUE END AS liked
+        u.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM post_views pv
-      JOIN posts p ON pv.post_id = p.id
-      JOIN users u ON p.author_id = u.id
-      LEFT JOIN post_likes pl 
-        ON pl.post_id = p.id AND pl.user_id = $1
+      JOIN posts ON pv.post_id = posts.id
+      JOIN users u ON posts.author_id = u.id
       WHERE pv.user_id = $1
-        AND p.timestamp >= NOW() - INTERVAL '7 days'
+        AND posts.timestamp >= NOW() - INTERVAL '7 days'
       ORDER BY pv.timestamp DESC
       `,
       [userId]
@@ -475,15 +459,12 @@ exports.getPublicProfilePosts = async (req, res) => {
         posts.*, 
         users.username AS author_name, 
         -- author_email omitted for security
-        users.avatar_url AS author_avatar,
-        EXISTS (
-          SELECT 1 FROM post_likes WHERE post_likes.post_id = posts.id AND post_likes.user_id = $1
-        ) AS liked
+        users.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM posts
       LEFT JOIN users ON posts.author_id = users.id
-      WHERE posts.author_id = $1
+      WHERE posts.author_id = $2
       ORDER BY posts.timestamp DESC
-    `, [userId]);
+    `, [req.user.userId, userId]);
     res.json(posts.rows);
   } catch (err) {
     console.error(err);

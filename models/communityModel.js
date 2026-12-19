@@ -1,5 +1,8 @@
 const pool = require('../db');
 
+// Counted from the memberships. Replaces the stored counter of c.*, which can drift.
+const MEMBER_COUNT = '(SELECT COUNT(*) FROM community_members m WHERE m.community_id = c.id)::int AS members';
+
 // Updated to match DB schema: supports slug column, default chatrooms
 exports.createCommunity = async ({ name, description, tagline, tags, created_by, banner_url = null, logo_url = null, chatrooms, slug = null }) => {
   const query = `
@@ -14,20 +17,11 @@ exports.createCommunity = async ({ name, description, tagline, tags, created_by,
   return rows[0];
 };
 
-exports.addChatroom = async (communityId, chatroomName) => {
-  const result = await pool.query(
-    `UPDATE communities SET chatrooms = array_append(chatrooms, $1)
-     WHERE id = $2 AND NOT (chatrooms @> ARRAY[$1]) RETURNING *`,
-    [chatroomName, communityId]
-  );
-  return result.rows[0];
-};
-
 exports.getAllCommunities = async (userId) => {
   const result = await pool.query(
     `
     SELECT 
-      c.*, 
+      c.*, ${MEMBER_COUNT}, 
       CASE 
         WHEN cm.user_id IS NOT NULL THEN true 
         ELSE false 
@@ -51,7 +45,7 @@ exports.getJoinedCommunitiesForUser = async (userId) => {
   const result = await pool.query(
     `
     SELECT 
-      c.*
+      c.*, ${MEMBER_COUNT}
     FROM 
       communities c
     INNER JOIN 
@@ -77,11 +71,12 @@ exports.getCommunityById = async (idOrSlug, userId) => {
 
   const query = `
     SELECT 
-      c.*, 
+      c.*, ${MEMBER_COUNT}, 
       CASE 
         WHEN cm.user_id IS NOT NULL THEN true 
         ELSE false 
-      END AS joined
+      END AS joined,
+      cm.role AS current_user_role
     FROM 
       communities c
     LEFT JOIN 
@@ -89,7 +84,7 @@ exports.getCommunityById = async (idOrSlug, userId) => {
     ON 
       c.id = cm.community_id AND cm.user_id = $2
     WHERE 
-      c.slug = $1 ${isNumeric ? 'OR c.id = $3' : ''}
+      c.slug = $1 ${isNumeric ? 'OR c.id = $3 ORDER BY c.id = $3 DESC' : ''}
     LIMIT 1
   `;
   const params = isNumeric ? [str, userId, parseInt(str, 10)] : [str, userId];
@@ -98,13 +93,15 @@ exports.getCommunityById = async (idOrSlug, userId) => {
   return result.rows[0];
 };
 
-exports.getCommunityPosts = async (creatorId) => {
+exports.getCommunityPosts = async (creatorId, viewerId) => {
   const result = await pool.query(
     `
     SELECT 
       p.*, 
       u.username AS author_name, 
-      u.avatar_url AS author_avatar
+      u.avatar_url AS author_avatar,
+      EXISTS (SELECT 1 FROM post_likes pl WHERE pl.post_id = p.id AND pl.user_id = $2) AS liked,
+      EXISTS (SELECT 1 FROM post_bookmarks pb WHERE pb.post_id = p.id AND pb.user_id = $2) AS bookmarked
     FROM 
       posts p
     JOIN 
@@ -114,7 +111,7 @@ exports.getCommunityPosts = async (creatorId) => {
     ORDER BY 
       p.timestamp DESC
     `,
-    [creatorId]
+    [creatorId, viewerId]
   );
 
   return result.rows;

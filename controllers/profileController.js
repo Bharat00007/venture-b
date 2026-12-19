@@ -1,5 +1,6 @@
 const { validatePassword } = require('../utilities/passwordPolicy');
 const { revokeUserAccessTokens } = require('../utilities/tokenRevocation');
+const { disconnectUser } = require('../socket/chatEvents');
 const { validateFullName } = require('../utilities/fullNameUtils');
 const bcrypt = require('bcrypt');
 const pool = require('../db');
@@ -312,6 +313,7 @@ exports.deleteAccount = async (req, res) => {
     await client.query('COMMIT');
     deleted = true;
     await revokeUserAccessTokens(userId);
+    await disconnectUser(userId);
 
     res.clearCookie('refreshToken', {
       httpOnly: true,

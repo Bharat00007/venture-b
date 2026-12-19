@@ -4,6 +4,60 @@ const path = require('path');
 const communityModel = require('../models/communityModel');
 const pool = require('../db');
 const uploadToR2 = require('../utilities/uploadFilesToR2');
+const chatroomModel = require('../models/chatroomModel');
+const chatroomArchiveModel = require('../models/chatroomArchiveModel');
+const chatroomCleanup = require('../jobs/chatroomCleanup');
+const chatEvents = require('../socket/chatEvents');
+const membershipModel = require('../models/membershipModel');
+const { inTransaction } = require('../utilities/transaction');
+const { searchMentionable } = require('../utilities/mentions');
+
+const MAX_RULES = 50;
+const MAX_RULE_LENGTH = 500;
+
+/** Parses the JSON-encoded rules list sent by the About editor. Returns null when malformed. */
+function parseRules(rawRules) {
+  let rules = rawRules;
+  if (typeof rules === 'string') {
+    try {
+      rules = JSON.parse(rules);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(rules) || rules.some((rule) => typeof rule !== 'string')) return null;
+  return rules.map((rule) => rule.trim()).filter(Boolean);
+}
+
+function sendChatError(res, err, context) {
+  if (err instanceof chatroomModel.ChatError) {
+    return res.status(err.status).json({ error: err.message, code: err.code });
+  }
+  console.error(`${context}:`, err);
+  return res.status(500).json({ error: 'Internal server error' });
+}
+
+/** Ends a user's live chat subscriptions once they are no longer a member. */
+async function endChatAccess(userId, communityId) {
+  const rooms = await chatroomModel.listRooms(communityId);
+  await chatEvents.evictFromCommunity(userId, communityId, rooms.map((room) => room.id));
+}
+
+/** Follows up on a membership that has just been deleted. */
+async function endMembership(userId, communityId) {
+  try {
+    await endChatAccess(userId, communityId);
+    await chatEvents.emitToCommunity(communityId, 'memberLeft', { userId: String(userId) });
+  } catch (err) {
+    console.error('Error announcing the end of a membership:', err);
+  }
+}
+
+async function broadcastRooms(communityId) {
+  const chatrooms = await chatroomModel.listRooms(communityId);
+  await chatEvents.emitToCommunity(communityId, 'chatroomsUpdated', { chatrooms });
+}
+
 async function isCommunityAdmin(communityId, userId) {
   const comm = await resolveCommunity(communityId);
   if (!comm) return false;
@@ -57,9 +111,13 @@ exports.createCommunity = async (req, res) => {
     `;
     const insertValues = [name, description, tagline, created_by, parsedTags, defaultChatrooms, slug];
     console.log('Executing initial DB insert with values:', insertValues);
-    const insertResult = await pool.query(insertQuery, insertValues);
-    const community = insertResult.rows[0];
-    const communityId = community.id;
+    // The creator's membership is part of creating the community, so neither can exist without the other
+    const communityId = await inTransaction(async (client) => {
+      const { rows: [{ id }] } = await client.query(insertQuery, insertValues);
+      await chatroomModel.insertDefaultRooms(client, id, created_by);
+      await membershipModel.addMember(id, created_by, client);
+      return id;
+    });
 
     // Step 2: Upload files using communityId
     const bannerFile = req.files?.banner?.[0];
@@ -67,27 +125,34 @@ exports.createCommunity = async (req, res) => {
 
     let banner_url = null;
     let logo_url = null;
+    let imagesFailed = false;
 
-    if (bannerFile) {
-      const bannerExt = path.extname(bannerFile.originalname);
-      const bannerKey = `banners/${communityId}${bannerExt}`;
-      const bannerTempPath = path.join(__dirname, '..', 'banners', `${communityId}${bannerExt}`);
-      fs.mkdirSync(path.dirname(bannerTempPath), { recursive: true });
-      fs.writeFileSync(bannerTempPath, bannerFile.buffer);
-      await uploadToR2(bannerTempPath, bannerKey, bannerFile.mimetype);
-      banner_url = uploadToR2.getR2PublicUrl(bannerKey);
-      console.log('Banner uploaded:', banner_url);
-    }
+    // The community exists by now. Without its images it is still usable, and they can be added later.
+    try {
+      if (bannerFile) {
+        const bannerExt = path.extname(bannerFile.originalname);
+        const bannerKey = `banners/${communityId}${bannerExt}`;
+        const bannerTempPath = path.join(__dirname, '..', 'banners', `${communityId}${bannerExt}`);
+        fs.mkdirSync(path.dirname(bannerTempPath), { recursive: true });
+        fs.writeFileSync(bannerTempPath, bannerFile.buffer);
+        await uploadToR2(bannerTempPath, bannerKey, bannerFile.mimetype);
+        banner_url = uploadToR2.getR2PublicUrl(bannerKey);
+        console.log('Banner uploaded:', banner_url);
+      }
 
-    if (logoFile) {
-      const logoExt = path.extname(logoFile.originalname);
-      const logoKey = `logos/${communityId}${logoExt}`;
-      const logoTempPath = path.join(__dirname, '..', 'logos', `${communityId}${logoExt}`);
-      fs.mkdirSync(path.dirname(logoTempPath), { recursive: true });
-      fs.writeFileSync(logoTempPath, logoFile.buffer);
-      await uploadToR2(logoTempPath, logoKey, logoFile.mimetype);
-      logo_url = uploadToR2.getR2PublicUrl(logoKey);
-      console.log('Logo uploaded:', logo_url);
+      if (logoFile) {
+        const logoExt = path.extname(logoFile.originalname);
+        const logoKey = `logos/${communityId}${logoExt}`;
+        const logoTempPath = path.join(__dirname, '..', 'logos', `${communityId}${logoExt}`);
+        fs.mkdirSync(path.dirname(logoTempPath), { recursive: true });
+        fs.writeFileSync(logoTempPath, logoFile.buffer);
+        await uploadToR2(logoTempPath, logoKey, logoFile.mimetype);
+        logo_url = uploadToR2.getR2PublicUrl(logoKey);
+        console.log('Logo uploaded:', logo_url);
+      }
+    } catch (err) {
+      console.error('Community image upload failed:', err);
+      imagesFailed = true;
     }
 
     // Step 3: Update the community record with logo_url and banner_url
@@ -105,74 +170,135 @@ exports.createCommunity = async (req, res) => {
     }
 
 
-    // Step 4: Add creator as initial member with role 'admin'
-    const existing = await pool.query(
-      `SELECT * FROM community_members WHERE community_id = $1 AND user_id = $2`,
-      [communityId, created_by]
-    );
-    if (existing.rows.length > 0) {
-      await pool.query(
-        `UPDATE community_members SET role = 'admin' WHERE community_id = $1 AND user_id = $2`,
-        [communityId, created_by]
-      );
-    } else {
-      await pool.query(
-        `INSERT INTO community_members (community_id, user_id, role) VALUES ($1, $2, $3)`,
-        [communityId, created_by, 'admin']
-      );
-    }
-
-    await pool.query(
-      `UPDATE communities SET members = members + 1 WHERE id = $1`,
-      [communityId]
-    );
-
-    // Step 5: Insert default settings for admin (creator) - only table fields
-    await pool.query(
-      `INSERT INTO community_user_settings (
-        community_id, user_id,
-        all_messages, mentions, reactions, announcements
-      ) VALUES (
-        $1, $2,
-        true, true, false, true
-      )
-      ON CONFLICT (community_id, user_id) DO NOTHING
-      `,
-      [communityId, created_by]
-    );
-
-    // Fetch the final updated community to return
-    const finalResult = await pool.query(`SELECT * FROM communities WHERE id = $1`, [communityId]);
-    const communityResult = { ...finalResult.rows[0], joined: true };
-    res.status(201).json({ community: communityResult });
+    const result = await communityModel.getCommunityById(communityId, created_by);
+    res.status(201).json({ community: result, imagesFailed });
   } catch (err) {
     console.error('❌ Create Community Error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
 };
 
+// Chat rooms. Routes run isCommunityMember first, which sets req.communityId and req.memberRole.
+exports.getChatrooms = async (req, res) => {
+  try {
+    const chatrooms = await chatroomModel.listRooms(req.communityId);
+    res.json({ chatrooms, maxChatrooms: chatroomModel.MAX_CHATROOMS, role: req.memberRole });
+  } catch (err) {
+    sendChatError(res, err, 'Error fetching chatrooms');
+  }
+};
+
 exports.addChatroom = async (req, res) => {
   try {
-    const comm = await resolveCommunity(req.params.id);
-    if (!comm) return res.status(404).json({ error: 'Community not found' });
-    const communityId = comm.id;
-    const { chatroomName } = req.body;
-    if (!chatroomName) {
-      return res.status(400).json({ error: 'Chatroom name is required' });
+    if (!chatroomModel.isModeratorRole(req.memberRole)) {
+      return res.status(403).json({ error: 'Only admins and moderators can create chat rooms.' });
     }
-    // Add chatroom to chatrooms array if not exists
-    const updateResult = await pool.query(
-      `UPDATE communities SET chatrooms = array_append(chatrooms, $1)
-       WHERE id = $2 AND NOT (chatrooms @> ARRAY[$1]) RETURNING *`,
-      [chatroomName, communityId]
-    );
-    if (updateResult.rows.length === 0) {
-      return res.status(400).json({ error: 'Chatroom already exists or community not found' });
-    }
-    res.json({ community: updateResult.rows[0] });
+    const chatroom = await chatroomModel.createRoom({
+      communityId: req.communityId,
+      name: req.body?.chatroomName,
+      messagingPermission: req.body?.messagingPermission,
+      createdBy: req.user.userId,
+    });
+    await broadcastRooms(req.communityId);
+    res.status(201).json({ chatroom });
   } catch (err) {
-    console.error('Error adding chatroom:', err);
-    res.status(500).json({ error: 'Internal server error' });
+    sendChatError(res, err, 'Error adding chatroom');
+  }
+};
+
+const ARCHIVE_WAIT_MS = 20000;
+
+/** Closes the room at once, and answers when it has been backed up as well. */
+exports.deleteChatroom = async (req, res) => {
+  try {
+    if (!chatroomModel.isModeratorRole(req.memberRole)) {
+      return res.status(403).json({ error: 'Only admins and moderators can delete chat rooms.' });
+    }
+    const { room, deletionId } = await chatroomModel.deleteRoom({
+      communityId: req.communityId,
+      chatroomId: req.params.chatroomId,
+      deletedBy: req.user.userId,
+    });
+    await chatEvents.closeChatroom(room.id);
+    await broadcastRooms(req.communityId);
+
+    // Goes on in the background if it takes long, and the cleanup job repeats it if it fails
+    let timer;
+    await Promise.race([
+      chatroomArchiveModel.processDeletion(deletionId),
+      new Promise((resolve) => { timer = setTimeout(resolve, ARCHIVE_WAIT_MS); }),
+    ]);
+    clearTimeout(timer);
+
+    const deletedRooms = await chatroomArchiveModel.listDeletedRooms(req.communityId);
+    const deletedChatroom = deletedRooms.find(({ id }) => id === room.id) ?? null;
+    const archived = deletedChatroom?.archiveStatus === 'verified';
+    res.json({
+      message: archived
+        ? 'Chat room deleted and backed up.'
+        : 'The chat room is closed, but its backup is not complete yet. This is retried automatically, and nothing is deleted permanently before the backup succeeds.',
+      archived,
+      chatroom: room,
+      deletedChatroom,
+    });
+  } catch (err) {
+    sendChatError(res, err, 'Error deleting chatroom');
+  }
+};
+
+/** Deleted rooms that can still be restored, for the people who can delete rooms. */
+exports.getDeletedChatrooms = async (req, res) => {
+  try {
+    if (!chatroomModel.isModeratorRole(req.memberRole)) {
+      return res.status(403).json({ error: 'Only admins and moderators can see deleted chat rooms.' });
+    }
+    res.json({
+      deletedChatrooms: await chatroomArchiveModel.listDeletedRooms(req.communityId),
+      retentionDays: chatroomArchiveModel.getRetentionDays(),
+      canRestore: req.memberRole === 'admin',
+    });
+  } catch (err) {
+    sendChatError(res, err, 'Error fetching deleted chatrooms');
+  }
+};
+
+exports.restoreChatroom = async (req, res) => {
+  try {
+    if (req.memberRole !== 'admin') {
+      return res.status(403).json({ error: 'Only the owner and admins can restore chat rooms.' });
+    }
+    const { room, deletionId } = await chatroomArchiveModel.restoreRoom({
+      communityId: req.communityId,
+      chatroomId: req.params.chatroomId,
+      restoredBy: req.user.userId,
+    });
+    await chatEvents.closeChatroom(room.id); // no subscription from before the deletion may come back to life
+    await broadcastRooms(req.communityId);
+    res.json({ message: 'Chat room restored', chatroom: room });
+    chatroomArchiveModel.processDeletion(deletionId); // removes the archive, and handles its own errors
+  } catch (err) {
+    sendChatError(res, err, 'Error restoring chatroom');
+  }
+};
+
+// Older history for one room. ?beforeTimestamp=&beforeId= identify the oldest message already loaded.
+exports.getChatroomMessages = async (req, res) => {
+  try {
+    const { beforeTimestamp, beforeId } = req.query;
+    const before = beforeTimestamp && beforeId
+      ? { timestamp: new Date(String(beforeTimestamp)), id: String(beforeId) }
+      : null;
+    if (before && Number.isNaN(before.timestamp.getTime())) {
+      return res.status(400).json({ error: 'Invalid beforeTimestamp' });
+    }
+    const { room } = await chatroomModel.getRoomAccess({
+      communityId: req.communityId,
+      chatroomId: req.params.chatroomId,
+      userId: req.user.userId,
+    });
+    res.json(await chatroomModel.listMessages(room.id, { before }));
+  } catch (err) {
+    sendChatError(res, err, 'Error fetching chatroom messages');
   }
 };
 
@@ -199,76 +325,64 @@ exports.getCommunitiesForUser = async (req, res) => {
   }
 };
 
-exports.toggleCommunityJoinStatus = async (req, res) => {
+const OWNER_CANNOT_LEAVE = {
+  code: 'OWNER_CANNOT_LEAVE',
+  error: 'You own this community, so you cannot leave it. Ownership cannot be transferred at the moment.',
+};
+
+/** Joins the signed-in user. Safe to repeat. Answers with the stored membership. */
+exports.joinCommunity = async (req, res) => {
   try {
-    const userId = req.user.userId;
-    const community = await communityModel.getCommunityById(req.params.id, userId);
-    if (!community) {
-      return res.status(404).json({ error: 'Community not found' });
-    }
-    const communityId = community.id;
-    if (!community) {
-      return res.status(404).json({ error: 'Community not found' });
-    }
+    const community = await resolveCommunity(req.params.id);
+    if (!community) return res.status(404).json({ error: 'Community not found' });
 
-    // Check if the user is already a member
-    const isMember = await pool.query(
-      `SELECT * FROM community_members WHERE community_id = $1 AND user_id = $2`,
-      [communityId, userId]
-    );
-
-    if (isMember.rows.length > 0) {
-      // User is already a member, remove them
-      await pool.query(
-        `DELETE FROM community_members WHERE community_id = $1 AND user_id = $2`,
-        [communityId, userId]
-      );
-
-      // Remove their settings as well
-      await pool.query(
-        `DELETE FROM community_user_settings WHERE community_id = $1 AND user_id = $2`,
-        [communityId, userId]
-      );
-
-      // Decrement the members count
-      await pool.query(
-        `UPDATE communities SET members = GREATEST(members - 1, 0) WHERE id = $1`,
-        [communityId]
-      );
-
-      return res.json({ message: 'Left the community' });
-    } else {
-      // User is not a member, add them
-      await pool.query(
-        `INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)`,
-        [communityId, userId]
-      );
-
-      // Insert default settings for new member - only table fields
-      await pool.query(
-        `INSERT INTO community_user_settings (
-          community_id, user_id,
-          all_messages, mentions, reactions, announcements
-        ) VALUES (
-          $1, $2,
-          true, true, false, true
-        )
-        ON CONFLICT (community_id, user_id) DO NOTHING
-        `,
-        [communityId, userId]
-      );
-
-      // Increment the members count
-      await pool.query(
-        `UPDATE communities SET members = members + 1 WHERE id = $1`,
-        [communityId]
-      );
-
-      return res.json({ message: 'Joined the community' });
-    }
+    const added = await membershipModel.addMember(community.id, req.user.userId);
+    const membership = await membershipModel.getMembership(community.id, req.user.userId);
+    res.json({ message: 'Joined the community', ...membership });
+    if (added) chatEvents.emitToCommunity(community.id, 'memberJoined', { member: membership.member });
   } catch (err) {
-    console.error('❌ Toggle Community Join Error:', err);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error('Error joining community:', err);
+    res.status(500).json({ error: 'Could not join the community. Please try again.' });
+  }
+};
+
+/** Ends the signed-in user's own membership. Owners have to stay. */
+exports.leaveCommunity = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const community = await resolveCommunity(req.params.id);
+    if (!community) return res.status(404).json({ error: 'Community not found' });
+    if (community.created_by === userId) return res.status(409).json(OWNER_CANNOT_LEAVE);
+
+    if (await membershipModel.removeMember(community.id, userId)) await endMembership(userId, community.id);
+    res.json({ message: 'Left the community', ...await membershipModel.getMembership(community.id, userId) });
+  } catch (err) {
+    console.error('Error leaving community:', err);
+    res.status(500).json({ error: 'Could not leave the community. Please try again.' });
+  }
+};
+
+/**
+ * Kept for browser tabs that still run the previous version, where a "Joined" button
+ * called this. It joins, but unlike before it never removes a member.
+ */
+exports.toggleCommunityJoinStatus = async (req, res, next) => {
+  try {
+    const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
+    if (community?.joined) return res.status(409).json({ error: 'You are already a member. Reload the page to see more options.' });
+    return exports.joinCommunity(req, res);
+  } catch (err) {
+    return next(err);
+  }
+};
+
+/** Members to mention in this community's chat: ?q=bhar. Runs after isCommunityMember. */
+exports.searchMembersForMention = async (req, res) => {
+  try {
+    res.json(await searchMentionable(req.query.q, req.communityId));
+  } catch (err) {
+    console.error('Error searching members for mentions:', err);
+    res.status(500).json({ error: 'Failed to search members' });
   }
 };
 
@@ -276,7 +390,7 @@ exports.getCommunityById = async (req, res) => {
   try {
     const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
     if (!community) return res.status(404).json({ error: 'Community not found' });
-    const communityPosts = await communityModel.getCommunityPosts(community.created_by);
+    const communityPosts = await communityModel.getCommunityPosts(community.created_by, req.user.userId);
     community.posts = communityPosts;
 
     res.json(community);
@@ -287,21 +401,28 @@ exports.getCommunityById = async (req, res) => {
 
 exports.updateCommunityRules = async (req, res) => {
   try {
-    const comm = await resolveCommunity(req.params.id);
-    if (!comm) return res.status(404).json({ error: 'Community not found' });
-    const communityId = comm.id;
-
-    if (!rules) {
-      return res.status(400).json({ error: 'Rules are required' });
+    // Same roles the About editor is shown to.
+    if (!chatroomModel.isModeratorRole(req.memberRole)) {
+      return res.status(403).json({ error: 'Only admins and moderators can edit community rules.' });
     }
 
-    await pool.query(
-      `UPDATE communities SET rules = $1 WHERE id = $2`,
-      [rules, communityId]
+    const rules = parseRules(req.body?.rules);
+    if (!rules) {
+      return res.status(400).json({ error: 'Rules must be a list of text entries.' });
+    }
+    if (rules.length > MAX_RULES || rules.some((rule) => rule.length > MAX_RULE_LENGTH)) {
+      return res.status(400).json({ error: `Use at most ${MAX_RULES} rules of up to ${MAX_RULE_LENGTH} characters each.` });
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE communities SET rules = $1 WHERE id = $2 RETURNING rules`,
+      [JSON.stringify(rules), req.communityId]
     );
-    res.json({ message: 'Community Rules updated' });
+    if (!rows.length) return res.status(404).json({ error: 'Community not found' });
+    res.json({ message: 'Community Rules updated', rules: rows[0].rules });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Error updating community rules:', err);
+    res.status(500).json({ error: 'Failed to update community rules' });
   }
 };
 
@@ -313,7 +434,10 @@ exports.deleteCommunity = async (req, res) => {
     const communityId = community.id;
     console.log('Fetched community for deletion:', community);
     if (!community) return res.status(404).json({ error: 'Community not found' });
-    // Optionally: check if req.user.userId === community.created_by
+    // Deleting a community also deletes its chat history, so only its creator or an admin may do it.
+    if (community.created_by !== req.user.userId && community.current_user_role !== 'admin') {
+      return res.status(403).json({ error: 'Only community admins can delete this community.' });
+    }
     console.log('About to delete community with ID:', communityId);
 
     // Delete from child tables first to avoid FK constraint errors=
@@ -327,6 +451,7 @@ exports.deleteCommunity = async (req, res) => {
     await communityModel.deleteCommunity(communityId);
     console.log('Community deleted successfully');
     res.json({ message: 'Community deleted' });
+    chatroomCleanup.runInBackground(); // the archives of its deleted rooms go too
   } catch (err) {
     console.error('❌ Delete Community Error:', err);
     res.status(500).json({ error: err.message });
@@ -385,15 +510,10 @@ exports.removeCommunityMember = async (req, res) => {
     if (!targetCheck.rows.length || targetCheck.rows[0].role === 'admin') {
       return res.status(400).json({ error: 'Cannot remove admin.' });
     }
-    // Remove member
-    await pool.query(
-      `DELETE FROM community_members WHERE community_id = $1 AND user_id = $2`,
-      [communityId, userId]
-    );
-    await pool.query(
-      `UPDATE communities SET members = GREATEST(members - 1, 0) WHERE id = $1`,
-      [communityId]
-    );
+    if (String(comm.created_by) === String(userId)) {
+      return res.status(400).json({ error: 'Cannot remove the owner of the community.' });
+    }
+    if (await membershipModel.removeMember(communityId, userId)) await endMembership(userId, communityId);
     res.json({ message: 'Member removed.' });
   } catch (err) {
     console.error('Error removing member:', err);
@@ -438,6 +558,7 @@ exports.promoteToModerator = async (req, res) => {
       `UPDATE community_members SET role = 'moderator' WHERE community_id = $1 AND user_id = $2`,
       [communityId, userId]
     );
+    await chatEvents.emitToCommunity(communityId, 'memberRoleChanged', { userId: String(userId), role: 'moderator' });
     res.json({ message: 'Member promoted to moderator.' });
   } catch (err) {
     console.error('Error promoting member:', err);
@@ -474,6 +595,7 @@ exports.demoteToMember = async (req, res) => {
       `UPDATE community_members SET role = 'member' WHERE community_id = $1 AND user_id = $2`,
       [communityId, userId]
     );
+    await chatEvents.emitToCommunity(communityId, 'memberRoleChanged', { userId: String(userId), role: 'member' });
     res.json({ message: 'Moderator demoted to member.' });
   } catch (err) {
     console.error('Error demoting member:', err);
@@ -620,17 +742,21 @@ exports.revokeReport = async (req, res) => {
 
 // Warn a user (admin only)
 exports.warnUser = async (req, res) => {
-  console.log('Warn user controller triggered');
-  const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
-  const communityId = comm.id;
+  const { communityId } = req;
   const { userId } = req.params;
-  const actingUserId = req.user.userId;
-  console.log('Parameters:', { communityId, userId, actingUserId });
   try {
+    if (req.memberRole !== 'admin') {
+      return res.status(403).json({ error: 'Only admin can warn members.' });
+    }
+    const { rows } = await pool.query(
+      `SELECT u.email FROM community_members cm JOIN users u ON u.id = cm.user_id
+       WHERE cm.community_id = $1 AND cm.user_id::text = $2`,
+      [communityId, userId]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Member not found.' });
+
     // Send warning email
-    const userRes = await pool.query(`SELECT email FROM users WHERE id=$1`,  [Number(userId)]);
-    const email = userRes.rows[0].email;
+    const { email } = rows[0];
     const { buildFrontendUrl } = require('../utilities/envConfig');
     const linkToCommunityDetails = buildFrontendUrl(`/community/${communityId}`);
     const linkToReportedUserProfile = buildFrontendUrl(`/profile/${userId}`);
@@ -638,7 +764,6 @@ exports.warnUser = async (req, res) => {
       const { sendReportWarningEmail } = require('../utilities/emailUtils');
       await sendReportWarningEmail(email, linkToReportedUserProfile, linkToCommunityDetails);
     }
-    console.log('Warning email sent to:', email);
     res.json({ message: 'User warned.' });
   } catch (err) {
     console.error('Error warning user:', err);
@@ -648,10 +773,11 @@ exports.warnUser = async (req, res) => {
 
 // Get per-user, per-community settings
 exports.getUserSettings = async (req, res) => {
-  const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
-  const communityId = comm.id;
+  const { communityId } = req;
   const { userId } = req.params;
+  if (userId !== String(req.user.userId)) {
+    return res.status(403).json({ error: 'You can only view your own settings.' });
+  }
   try {
     const result = await pool.query(
       'SELECT * FROM community_user_settings WHERE community_id=$1 AND user_id=$2',
@@ -678,10 +804,11 @@ exports.getUserSettings = async (req, res) => {
 
 // Save per-user, per-community settings
 exports.saveUserSettings = async (req, res) => {
-  const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
-  const communityId = comm.id;
+  const { communityId } = req;
   const { userId } = req.params;
+  if (userId !== String(req.user.userId)) {
+    return res.status(403).json({ error: 'You can only change your own settings.' });
+  }
   const settings = req.body;
   try {
     const result = await pool.query(
@@ -734,11 +861,15 @@ exports.updateGeneralSettings = async (req, res) => {
     const { name, description, tagline, tags } = req.body;
     if (!name || !description || !tagline || !tags) {
       console.warn('Missing required fields:', { name, description, tagline, tags });
-      return res.status(400).json({ error: 'All feilds are required' });
+      return res.status(400).json({ error: 'All fields are required' });
     }
     const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
     if (!community) {
       return res.status(404).json({ error: 'Community not found' });
+    }
+    // Same people the settings page lets edit: the creator and admins
+    if (community.created_by !== req.user.userId && community.current_user_role !== 'admin') {
+      return res.status(403).json({ error: 'Only community admins can change general settings.' });
     }
     const communityId = community.id;
 

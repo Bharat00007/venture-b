@@ -1,4 +1,5 @@
 const pool = require('../db');
+const { searchMentionable } = require('../utilities/mentions');
 
 exports.getAllUsers = async (req, res) => {
   const limit = parseInt(req.query.limit) || 50;
@@ -15,6 +16,16 @@ exports.getAllUsers = async (req, res) => {
   } catch (error) {
     console.error("Error fetching users for mentions:", error);
     res.status(500).json({ error: "Failed to fetch users" });
+  }
+};
+
+/** People to mention in a comment: GET /api/users/mentions?q=bhar */
+exports.searchUsersForMention = async (req, res) => {
+  try {
+    res.json(await searchMentionable(req.query.q));
+  } catch (error) {
+    console.error('Error searching users for mentions:', error);
+    res.status(500).json({ error: 'Failed to search users' });
   }
 };
 

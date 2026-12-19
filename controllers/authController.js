@@ -3,7 +3,6 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const fs = require('fs');
 const path = require('path');
-const pdf = require('html-pdf');
 const pool = require('../db'); // Assuming you have a db.js file for database connection
 const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
 const { generateAccessToken, generateRefreshToken, verifyRefreshToken, generateEmailToken, generatePasswordResetToken } = require('../utilities/tokenUtils');

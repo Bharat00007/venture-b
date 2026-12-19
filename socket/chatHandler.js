@@ -1,337 +1,313 @@
-const { redisClient } = require('../redis/redisClient');
-const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
+const jwt = require('jsonwebtoken');
+const { randomUUID } = require('crypto');
 const path = require('path');
 const fs = require('fs');
+const pool = require('../db');
+const { redisClient } = require('../redis/redisClient');
+const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
+const { resolveCommunity } = require('../utilities/slugUtils');
+const { isUserTokenRevoked } = require('../utilities/tokenRevocation');
+const { isAllowedByPreferences } = require('../utilities/notificationUtils');
+const { getMentionedIds } = require('../utilities/mentions');
 const { checkCommunityMembership } = require('../middleware/communityMemberCheck');
+const chatrooms = require('../models/chatroomModel');
+const { communityKey, chatroomKey, userKey, emitToChatroom } = require('./chatEvents');
+
+const { ChatError } = chatrooms;
 
 // Track online users and their joined communities
-const { registerOnlineUser, unregisterOnlineUser } = require('./socketManager');
+const { registerOnlineUser, unregisterOnlineUser, sendNotificationToUser } = require('./socketManager');
 const userCommunities = {}; // { userId: Set of communityIds }
 const offlineTimeouts = {};
 
+// Presence-only pseudo community every signed-in client joins.
+const GLOBAL_PRESENCE = 'global';
+
+/** Identifies the socket from its access token. Client-sent user ids are never trusted. */
+async function authenticateSocket(socket, next) {
+  try {
+    const decoded = jwt.verify(socket.handshake.auth?.token || '', process.env.JWT_SECRET);
+    if (!decoded.userId || await isUserTokenRevoked(decoded)) throw new Error('revoked');
+    socket.userId = String(decoded.userId);
+    next();
+  } catch {
+    next(new Error('UNAUTHORIZED'));
+  }
+}
+
+/** Resolves the target room and checks, against the database, that this user may access it. */
+async function authorizeRoom(socket, { communityId, chatroomId }) {
+  const community = await resolveCommunity(communityId);
+  if (!community) throw new ChatError(404, 'COMMUNITY_NOT_FOUND', 'Community not found');
+  const access = await chatrooms.getRoomAccess({ communityId: community.id, chatroomId, userId: socket.userId });
+  return { community, ...access };
+}
+
+// 1) Persist a notification for every community member (respecting prefs)
+// 2) Emit realtime 'notification' events to online members via socketManager
+// Whoever is mentioned hears about that instead, unless they turned mentions off.
+async function notifyMembers(community, message) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT cm.user_id, COALESCE(s.mentions, TRUE) AS wants_mentions
+       FROM community_members cm
+       LEFT JOIN community_user_settings s ON s.community_id = cm.community_id AND s.user_id = cm.user_id
+       WHERE cm.community_id = $1`,
+      [community.id]
+    );
+    const mentioned = new Set(getMentionedIds(message.content));
+    const link = `/community/${community.slug || community.id}`;
+    const messageNote = { type: 'community', text: `${message.userName} posted in ${community.name}`, link };
+    const mentionNote = { type: 'mention', text: `${message.userName} mentioned you in ${community.name}`, link: `${link}/chat` };
+
+    for (const row of rows) {
+      const uid = String(row.user_id);
+      if (uid === message.userId) continue;
+      try {
+        const isMentioned = mentioned.has(row.user_id) && row.wants_mentions && await isAllowedByPreferences(uid, 'mention');
+        const note = isMentioned ? mentionNote : messageNote;
+        if (!isMentioned && !await isAllowedByPreferences(uid, 'community')) continue;
+        await pool.query(
+          `INSERT INTO notifications (user_id, actor_id, type, text, link, read, timestamp) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [uid, message.userId, note.type, note.text, note.link, false, new Date()]
+        );
+        if (userCommunities[uid]?.has(String(community.id))) {
+          sendNotificationToUser(uid, note);
+        }
+      } catch (err) {
+        console.error('Error notifying/persisting for community member', uid, err);
+      }
+    }
+  } catch (err) {
+    console.error('Error sending/persisting community notifications:', err);
+  }
+}
+
+async function uploadAttachments(communityId, messageId, attachments) {
+  const uploadDir = path.join(__dirname, '..', 'uploads');
+  fs.mkdirSync(uploadDir, { recursive: true });
+
+  const uploaded = [];
+  for (let i = 0; i < attachments.length; i++) {
+    const attachment = attachments[i];
+    // ext is client input and ends up in a file path
+    const ext = String(attachment.ext || 'pdf').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 'bin';
+    const contentType = attachment.contentType || 'application/octet-stream';
+    const name = `${messageId}_${i}.${ext}`;
+    const tempFilePath = path.join(uploadDir, name);
+    fs.writeFileSync(tempFilePath, Buffer.from(attachment.buffer));
+
+    const fileKey = `communityMedia/${communityId}/${name}`;
+    const fileUrl = await uploadFilesToR2(tempFilePath, fileKey, contentType);
+    uploaded.push({ url: fileUrl || uploadFilesToR2.getR2PublicUrl(fileKey), contentType, name });
+  }
+  return uploaded;
+}
+
+async function broadcastPresence(io, userId, communityId, status) {
+  io.to(communityKey(communityId)).emit('userStatus', { userId, status });
+  try {
+    const setKey = `community:${communityId}:online`;
+    if (status === 'online') await redisClient.sAdd(setKey, userId);
+    else await redisClient.sRem(setKey, userId);
+    // publish so other server instances can relay the status to their connected sockets
+    await redisClient.publish(`presence:community:${communityId}`, JSON.stringify({ userId, status, communityId }));
+  } catch (err) {
+    console.error('Error updating Redis presence', err);
+  }
+}
+
+async function getOnlineUserIds(communityId) {
+  try {
+    return await redisClient.sMembers(`community:${communityId}:online`);
+  } catch {
+    // fall back to this instance's view
+    return Object.keys(userCommunities).filter((uid) => userCommunities[uid].has(communityId));
+  }
+}
+
 const setupChatHandlers = (io) => {
-    
+  io.use(authenticateSocket);
+
   io.on('connection', (socket) => {
-    
-    socket.on('joinChatroom', async ({ communityId, chatroom, userId }) => {
-      const roomKey = `community:${communityId}:chatroom:${chatroom}`;
-      
-      // Verify user is a member of the community
-      const { isMember } = await checkCommunityMembership(userId, communityId);
-      if (!isMember) {
-        socket.emit('error', { message: 'You are not a member of this community' });
-        return;
-      }
-      
-      socket.join(roomKey);
-      const messages = await redisClient.lRange(roomKey, 0, 49);
-      socket.emit('chatHistory', messages.reverse().map(JSON.parse));
-    });
+    const { userId } = socket;
+    socket.join(userKey(userId));
 
-    socket.on('sendMessage', async ({ communityId, chatroom, message }) => {
-      // Verify user is a member of the community
-      const { isMember } = await checkCommunityMembership(message.userId, communityId);
-      if (!isMember) {
-        socket.emit('error', { message: 'You are not a member of this community' });
-        return;
-      }
-
-      const roomKey = `community:${communityId}:chatroom:${chatroom}`;
-      const msgObj = {
-        ...message,
-        timestamp: Date.now(),
-      };
-      await redisClient.lPush(roomKey, JSON.stringify(msgObj));
-      await redisClient.lTrim(roomKey, 0, 49);
-      await redisClient.publish(`community:${communityId}:chatroom:${chatroom}:channel`, JSON.stringify(msgObj));
-      // 1) Persist a notification for every community member (respecting prefs)
-      // 2) Emit realtime 'notification' events to online members via socketManager
+    // Registers a handler that always answers: through the ack when there is one, else an 'error' event.
+    const on = (event, handler) => socket.on(event, async (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : null;
       try {
-        const { isAllowedByPreferences } = require('../utilities/notificationUtils');
-        const { sendNotificationToUser } = require('./socketManager');
-        const pool = require('../db');
-
-        // Fetch community name once (fallback to id if not found)
-        let communityName = communityId;
-        try {
-          const cRes = await pool.query('SELECT name FROM communities WHERE id = $1 LIMIT 1', [communityId]);
-          if (cRes.rows[0] && cRes.rows[0].name) communityName = cRes.rows[0].name;
-        } catch (err) {
-          console.warn('Could not fetch community name for id', communityId, err && err.message ? err.message : err);
-        }
-
-        // Get all community members
-        const membersRes = await pool.query('SELECT user_id FROM community_members WHERE community_id = $1', [communityId]);
-        const memberRows = membersRes.rows || [];
-
-        for (const row of memberRows) {
-          const uid = String(row.user_id);
-          try {
-            // skip the sender
-            if (uid === String(message.userId) || uid === message.userId) continue;
-
-            const allowed = await isAllowedByPreferences(uid, 'community');
-            if (!allowed) continue;
-
-            // Insert persistent notification row for this member
-            const text = `${message.username || 'Someone'} posted in ${communityName}`;
-            await pool.query(`INSERT INTO notifications (user_id, actor_id, type, text, link, read, timestamp) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [uid, message.userId || null, 'community', text, `/community/${communityId}`, false, new Date()]);
-
-            // If the user is online (tracked in userCommunities mapping), emit realtime event
-            if (userCommunities[uid] && userCommunities[uid].has(communityId)) {
-              sendNotificationToUser(uid, { type: 'community', text, link: `/community/${communityId}` });
-            }
-          } catch (err) {
-            console.error('Error notifying/persisting for community member', uid, err);
-          }
-        }
+        const result = await handler(payload || {});
+        reply?.({ success: true, ...result });
       } catch (err) {
-        console.error('Error sending/persisting community notifications:', err);
+        const expected = err instanceof ChatError;
+        if (!expected) console.error(`Socket event ${event} failed:`, err);
+        const message = expected ? err.message : 'Something went wrong. Please try again.';
+        if (reply) reply({ error: message, code: expected ? err.code : 'INTERNAL' });
+        else socket.emit('error', { message });
       }
     });
 
-    socket.on('sendMediaFiles', async ({ communityId, chatroom, message }, callback) => {
-      try {
-        // Verify user is a member of the community
-        const { isMember } = await checkCommunityMembership(message.userId, communityId);
-        if (!isMember) {
-          socket.emit('error', { message: 'You are not a member of this community' });
-          callback && callback({ error: 'You are not a member of this community' });
-          return;
-        }
-
-        // Upload each attachment to R2 and collect URLs
-        const uploadedAttachments = [];
-        for (let i = 0; i < message.attachments.length; i++) {
-          const attachment = message.attachments[i];
-          const buffer = Buffer.from(attachment.buffer);
-          const ext = attachment.ext || 'pdf';
-          const contentType = attachment.contentType || 'application/octet-stream';
-          const fileName = `${message.id}_${i}`;
-          const tempFilePath = path.join(__dirname, '..', 'uploads', `${fileName}.${ext}`);
-          fs.writeFileSync(tempFilePath, buffer);
-
-          // Upload to R2
-          const fileKey = `communityMedia/${communityId}/${fileName}.${ext}`;
-          const fileUrl = await uploadFilesToR2(tempFilePath, fileKey, contentType);
-
-          // Store metadata for frontend (URL, type, name)
-          uploadedAttachments.push({
-            url: fileUrl || uploadFilesToR2.getR2PublicUrl(fileKey),
-            contentType: contentType,
-            name: `${fileName}.${ext}`,
-          });
-        }
-
-        // Replace attachments with URLs
-        const msgObj = {
-          ...message,
-          attachments: uploadedAttachments,
-          timestamp: Date.now(),
-        };
-
-        const roomKey = `community:${communityId}:chatroom:${chatroom}`;
-        await redisClient.lPush(roomKey, JSON.stringify(msgObj));
-        await redisClient.lTrim(roomKey, 0, 49);
-        await redisClient.publish(`community:${communityId}:chatroom:${chatroom}:channel`, JSON.stringify(msgObj));
-        callback && callback({ success: true });
-      } catch (err) {
-        callback && callback({ error: err.message || "Upload failed" });
+    const leaveChatrooms = () => {
+      for (const key of [...socket.rooms]) {
+        if (key.startsWith(chatroomKey(''))) socket.leave(key);
       }
+    };
+
+    // A socket follows exactly one chat room: joining one leaves the previous one.
+    let joinSequence = 0;
+    on('joinChatroom', async (payload) => {
+      const sequence = ++joinSequence;
+      leaveChatrooms();
+      const { room, role, canPost } = await authorizeRoom(socket, payload);
+      // The user already switched again while this was being checked.
+      if (sequence !== joinSequence) throw new ChatError(409, 'SUPERSEDED', 'Switched to another chat room.');
+      // Subscribe before reading history so that no message falls in between.
+      socket.join(chatroomKey(room.id));
+      const history = await chatrooms.listMessages(room.id);
+      return { chatroomId: room.id, role, canPost, ...history };
     });
 
-    socket.on('pinMessage', async ({ communityId, chatroom, messageId, isPinned }) => {
-      const roomKey = `community:${communityId}:chatroom:${chatroom}`;
-      const messages = await redisClient.lRange(roomKey, 0, 49);
-      const idx = messages.findIndex(msg => JSON.parse(msg).id === messageId);
-      if (idx !== -1) {
-        const msgObj = JSON.parse(messages[idx]);
-        msgObj.isPinned = isPinned;
-        await redisClient.lSet(roomKey, idx, JSON.stringify(msgObj));
-        io.to(roomKey).emit('messagePinned', { messageId, isPinned });
+    on('leaveChatroom', () => {
+      joinSequence++;
+      leaveChatrooms();
+    });
+
+    // Runs after the sender has been answered: neither the broadcast nor the
+    // notifications should make sending slower. Both handle their own errors.
+    const announce = ({ created, message, community }, { notify = false } = {}) => {
+      if (!created) return; // a retry of a message everyone already has
+      emitToChatroom({ id: message.chatroomId, communityId: message.communityId }, 'newMessage', message);
+      if (notify) notifyMembers(community, message);
+    };
+
+    // One at a time per socket, so that quick messages keep the order they were sent in.
+    let lastSend = Promise.resolve();
+    on('sendMessage', async ({ message, communityId, chatroomId }) => {
+      const send = lastSend.then(() => chatrooms.createMessage({
+        id: message?.id,
+        communityId,
+        chatroomId,
+        userId,
+        content: message?.content,
+        replyToMessageId: message?.replyToMessageId,
+      }));
+      lastSend = send.catch(() => {});
+      const result = await send;
+      announce(result, { notify: true });
+      return { message: result.message };
+    });
+
+    on('sendMediaFiles', async ({ message, ...target }) => {
+      const access = await authorizeRoom(socket, target);
+      chatrooms.assertCanPost(access); // before anything is uploaded
+      const { community, room } = access;
+      if (!Array.isArray(message?.attachments) || !message.attachments.length) {
+        throw new ChatError(400, 'NO_ATTACHMENTS', 'No files were attached.');
       }
+      const id = randomUUID();
+      const result = await chatrooms.createMessage({
+        id,
+        communityId: community.id,
+        chatroomId: room.id,
+        userId,
+        content: message.content,
+        type: 'file',
+        attachments: await uploadAttachments(community.id, id, message.attachments),
+        replyToMessageId: message.replyToMessageId,
+      });
+      announce(result);
+      return { message: result.message };
     });
 
-    socket.on('editMessage', async ({ communityId, chatroom, messageId, newContent }) => {
-      const roomKey = `community:${communityId}:chatroom:${chatroom}`;
-      const messages = await redisClient.lRange(roomKey, 0, 49);
-      const idx = messages.findIndex(msg => JSON.parse(msg).id === messageId);
-      if (idx !== -1) {
-        const msgObj = JSON.parse(messages[idx]);
-        msgObj.content = newContent;
-        msgObj.edited = true;
-        await redisClient.lSet(roomKey, idx, JSON.stringify(msgObj));
-        io.to(roomKey).emit('messageEdited', { messageId, newContent });
+    on('pinMessage', async ({ messageId, isPinned, ...target }) => {
+      const { room, role } = await authorizeRoom(socket, target);
+      if (!chatrooms.isModeratorRole(role)) {
+        throw new ChatError(403, 'FORBIDDEN', 'Only admins and moderators can pin messages.');
       }
+      await chatrooms.setMessagePinned(room.id, messageId, isPinned);
+      await emitToChatroom(room, 'messagePinned', { messageId, isPinned: Boolean(isPinned) });
     });
 
-    socket.on('deleteMessage', async ({ communityId, chatroom, messageId }) => {
-        const roomKey = `community:${communityId}:chatroom:${chatroom}`;
-        const messages = await redisClient.lRange(roomKey, 0, 49);
-        const idx = messages.findIndex(msg => JSON.parse(msg).id === messageId);
-        if (idx !== -1) {
-          await redisClient.lRem(roomKey, 1, messages[idx]);
-          io.to(roomKey).emit('messageDeleted', messageId);
-        }
+    on('editMessage', async ({ messageId, newContent, ...target }) => {
+      const access = await authorizeRoom(socket, target);
+      // Editing publishes new text, so it needs the same permission as posting.
+      chatrooms.assertCanPost(access);
+      const message = await chatrooms.getMessage(access.room.id, messageId);
+      if (message.userId !== userId) throw new ChatError(403, 'FORBIDDEN', 'You can only edit your own messages.');
+      const savedContent = await chatrooms.editMessage(access.room.id, messageId, newContent);
+      await emitToChatroom(access.room, 'messageEdited', { messageId, newContent: savedContent });
     });
 
-    socket.on('joinCommunity', async ({ communityId, userId }, callback) => {
-      if (!communityId || !userId) return;
-      socket.join(communityId);
-      socket.userId = userId; // store on socket for disconnect handling
+    on('deleteMessage', async ({ messageId, ...target }) => {
+      const { room, role } = await authorizeRoom(socket, target);
+      const message = await chatrooms.getMessage(room.id, messageId);
+      if (message.userId !== userId && !chatrooms.isModeratorRole(role)) {
+        throw new ChatError(403, 'FORBIDDEN', 'You can only delete your own messages.');
+      }
+      await chatrooms.deleteMessage(room.id, messageId);
+      await emitToChatroom(room, 'messageDeleted', { messageId });
+    });
+
+    on('reactToMessage', async ({ messageId, emoji, ...target }) => {
+      const { room } = await authorizeRoom(socket, target);
+      const reactions = await chatrooms.toggleReaction(room.id, messageId, emoji, userId);
+      await emitToChatroom(room, 'messageReaction', { messageId, reactions });
+    });
+
+    on('joinCommunity', async ({ communityId: requestedId }) => {
+      let communityId = GLOBAL_PRESENCE;
+      if (requestedId !== GLOBAL_PRESENCE) {
+        const { isMember, resolvedCommunityId } = await checkCommunityMembership(userId, requestedId);
+        if (!isMember) throw new ChatError(403, 'NOT_A_MEMBER', 'You are not a member of this community');
+        communityId = String(resolvedCommunityId);
+      }
+      if (!socket.connected) return {}; // left while membership was being checked
+
+      socket.join(communityKey(communityId));
       registerOnlineUser(userId, socket.id);
       if (!userCommunities[userId]) userCommunities[userId] = new Set();
       userCommunities[userId].add(communityId);
-
-      // Add user to Redis online set for this community and publish presence
-      try {
-        const setKey = `community:${communityId}:online`;
-        await redisClient.sAdd(setKey, String(userId));
-        const payload = JSON.stringify({ userId: String(userId), status: 'online', communityId });
-        // publish so other server instances can relay the status to their connected sockets
-        await redisClient.publish(`presence:community:${communityId}`, payload);
-        // get authoritative list from Redis and emit back to this socket
-        try {
-          const redisMembers = await redisClient.sMembers(setKey);
-          if (Array.isArray(redisMembers)) {
-            socket.emit('communityOnlineUsers', { communityId, userIds: redisMembers });
-            if (typeof callback === 'function') callback({ communityId, userIds: redisMembers });
-          }
-        } catch (err) {
-          // ignore redis members error
-        }
-      } catch (err) {
-        console.error('Error updating Redis presence on joinCommunity', err);
-      }
       if (offlineTimeouts[userId]) {
         clearTimeout(offlineTimeouts[userId]);
         delete offlineTimeouts[userId];
       }
-      // Emit to all: this user is online
-      io.to(communityId).emit('userStatus', { userId, status: 'online' });
 
-      // Emit to this socket: all currently online userIds in this community
-      const onlineUserIds = Object.keys(userCommunities).filter(uid => userCommunities[uid] && userCommunities[uid].has(communityId));
-      socket.emit('communityOnlineUsers', { communityId, userIds: onlineUserIds });
+      await broadcastPresence(io, userId, communityId, 'online');
+      const result = { communityId, userIds: await getOnlineUserIds(communityId) };
+      socket.emit('communityOnlineUsers', result);
+      return result;
     });
 
-    socket.on('requestCommunityOnlineUsers', ({ communityId }) => {
-      if (!communityId) return;
-      // Prefer authoritative list from Redis if available
-      (async () => {
-        try {
-          const setKey = `community:${communityId}:online`;
-          const redisMembers = await redisClient.sMembers(setKey);
-          if (Array.isArray(redisMembers)) {
-            socket.emit('communityOnlineUsers', { communityId, userIds: redisMembers });
-            return;
-          }
-        } catch (err) {
-          // fallback to in-memory mapping
-        }
-        const onlineUserIds = Object.keys(userCommunities).filter(uid => userCommunities[uid] && userCommunities[uid].has(communityId));
-        socket.emit('communityOnlineUsers', { communityId, userIds: onlineUserIds });
-      })();
+    on('requestCommunityOnlineUsers', async ({ communityId: requestedId }) => {
+      const community = await resolveCommunity(requestedId);
+      // Only for communities this socket was allowed to join
+      if (!community || !socket.rooms.has(communityKey(community.id))) return;
+      const communityId = String(community.id);
+      socket.emit('communityOnlineUsers', { communityId, userIds: await getOnlineUserIds(communityId) });
     });
 
     // Allow a socket to request the current online status for a specific userId
-    socket.on('requestUserStatus', ({ userId }) => {
-      if (!userId) return;
-      const isOnline = !!(userCommunities[userId] && userCommunities[userId].size > 0);
-      socket.emit('userStatus', { userId, status: isOnline ? 'online' : 'offline' });
+    on('requestUserStatus', ({ userId: targetId }) => {
+      if (!targetId) return;
+      const isOnline = userCommunities[targetId]?.size > 0;
+      socket.emit('userStatus', { userId: targetId, status: isOnline ? 'online' : 'offline' });
     });
 
     socket.on('disconnect', () => {
-      const userId = socket.userId;
-      if (userId) {
-        unregisterOnlineUser(userId);
-        if (userCommunities[userId]) {
-          // Delay offline emit
-          offlineTimeouts[userId] = setTimeout(async () => {
-            try {
-              const communities = userCommunities[userId];
-              if (communities) {
-                // Support multiple shapes defensively (Set, Array, plain object)
-                if (communities instanceof Set) {
-                  for (const communityId of communities) {
-                    io.to(communityId).emit('userStatus', { userId, status: 'offline' });
-                    // Remove from Redis set and publish offline
-                    try {
-                      const setKey = `community:${communityId}:online`;
-                      await redisClient.sRem(setKey, String(userId));
-                      const payload = JSON.stringify({ userId: String(userId), status: 'offline', communityId });
-                      await redisClient.publish(`presence:community:${communityId}`, payload);
-                    } catch (err) {
-                      console.error('Error removing Redis presence on disconnect', err);
-                    }
-                  }
-                } else if (Array.isArray(communities)) {
-                  for (const communityId of communities) {
-                    io.to(communityId).emit('userStatus', { userId, status: 'offline' });
-                    try {
-                      const setKey = `community:${communityId}:online`;
-                      await redisClient.sRem(setKey, String(userId));
-                      const payload = JSON.stringify({ userId: String(userId), status: 'offline', communityId });
-                      await redisClient.publish(`presence:community:${communityId}`, payload);
-                    } catch (err) {
-                      console.error('Error removing Redis presence on disconnect', err);
-                    }
-                  }
-                } else if (typeof communities === 'object') {
-                  for (const communityId of Object.keys(communities)) {
-                    io.to(communityId).emit('userStatus', { userId, status: 'offline' });
-                    try {
-                      const setKey = `community:${communityId}:online`;
-                      await redisClient.sRem(setKey, String(userId));
-                      const payload = JSON.stringify({ userId: String(userId), status: 'offline', communityId });
-                      await redisClient.publish(`presence:community:${communityId}`, payload);
-                    } catch (err) {
-                      console.error('Error removing Redis presence on disconnect', err);
-                    }
-                  }
-                }
-              }
-            } catch (err) {
-              console.error('Error while emitting offline status for user', userId, err);
-            } finally {
-              try { delete userCommunities[userId]; } catch (e) {}
-              try { delete offlineTimeouts[userId]; } catch (e) {}
-            }
-          }, 3000); // 3 seconds
+      if (!userCommunities[userId]) return;
+      unregisterOnlineUser(userId);
+      clearTimeout(offlineTimeouts[userId]);
+      // Delay offline emit so a reconnect or page change does not flicker
+      offlineTimeouts[userId] = setTimeout(async () => {
+        const communities = userCommunities[userId] || [];
+        delete userCommunities[userId];
+        delete offlineTimeouts[userId];
+        for (const communityId of communities) {
+          await broadcastPresence(io, userId, communityId, 'offline');
         }
-      }
+      }, 3000);
     });
-
-    socket.on('reactToMessage', async ({ communityId, chatroom, messageId, emoji, userId }) => {
-      const roomKey = `community:${communityId}:chatroom:${chatroom}`;
-      const messages = await redisClient.lRange(roomKey, 0, 49);
-      const idx = messages.findIndex(msg => JSON.parse(msg).id === messageId);
-      if (idx !== -1) {
-        const msgObj = JSON.parse(messages[idx]);
-        if (!msgObj.reactions) msgObj.reactions = [];
-        let reaction = msgObj.reactions.find(r => r.emoji === emoji);
-        if (reaction) {
-          if (reaction.users.includes(userId)) {
-            // Remove reaction
-            reaction.users = reaction.users.filter(u => u !== userId);
-            reaction.count = reaction.users.length;
-            if (reaction.count === 0) {
-              msgObj.reactions = msgObj.reactions.filter(r => r.emoji !== emoji);
-            }
-          } else {
-            // Add user to reaction
-            reaction.users.push(userId);
-            reaction.count = reaction.users.length;
-          }
-        } else {
-          // New reaction
-          msgObj.reactions.push({ emoji, count: 1, users: [userId] });
-        }
-        await redisClient.lSet(roomKey, idx, JSON.stringify(msgObj));
-        io.to(roomKey).emit('messageReaction', { messageId, reactions: msgObj.reactions });
-      }
-    });
-
   });
 };
 

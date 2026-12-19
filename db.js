@@ -54,6 +54,11 @@ connectionUrl.searchParams.delete('sslrootcert');
 const pool = new Pool({
   connectionString: connectionUrl.toString(),
   ...(Object.keys(sslConfig).length ? { ssl: sslConfig } : {}),
+  keepAlive: true, // remote databases and firewalls drop silent connections
 });
+
+// A pooled connection that breaks while idle is replaced by the pool. Without a
+// listener, Node.js treats this event as fatal and stops the whole server.
+pool.on('error', (err) => console.error('Idle PostgreSQL connection lost:', err.message));
 
 module.exports = pool;
