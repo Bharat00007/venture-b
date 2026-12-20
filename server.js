@@ -48,6 +48,13 @@ const corsOrigin = (origin, callback) => {
 };
 
 const app = express();
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 // Configure Express trust proxy for Render / Cloudflare / reverse-proxy deployments
 // without trusting arbitrary public forwarding headers
@@ -114,8 +121,15 @@ app.use((req, res, next) => {
   res.status(404).json({ error: 'Not Found' });
 });
 
-// Catch all internal errors
+// Catch all internal errors (and malformed JSON payloads)
 app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400))) {
+    return res.status(400).json({
+      success: false,
+      message: 'Malformed JSON request body',
+      error: { code: 'INVALID_JSON' },
+    });
+  }
   console.error('🔥 Uncaught Server Error:', err);
   res.status(500).json({ error: 'Internal Server Error' });
 });

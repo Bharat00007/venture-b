@@ -1,4 +1,5 @@
 const { validatePassword } = require('../utilities/passwordPolicy');
+const { validationResult } = require('express-validator');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const fs = require('fs');
@@ -585,9 +586,33 @@ exports.verifyEmail = async (req, res) => {
 
 exports.login = async (req, res) => {
   try {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid login payload',
+        error: { code: 'INVALID_INPUT' },
+        data: {},
+      });
+    }
+
+    const validationErrors = validationResult(req);
+    if (!validationErrors.isEmpty()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid email address and password',
+        error: { code: 'INVALID_INPUT' },
+        data: {},
+      });
+    }
+
     const { email, password } = req.body;
 
-    if (!email || !password) {
+    if (
+      typeof email !== 'string' ||
+      typeof password !== 'string' ||
+      !email.trim() ||
+      !password.trim()
+    ) {
       return res.status(400).json({
         success: false,
         message: 'Email and password are required',
@@ -596,9 +621,19 @@ exports.login = async (req, res) => {
       });
     }
 
+    const normalizedEmail = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid email address',
+        error: { code: 'INVALID_EMAIL' },
+        data: {},
+      });
+    }
+
     const result = await pool.query(
       `SELECT * FROM users WHERE LOWER(email) = LOWER($1)`,
-      [email]
+      [normalizedEmail]
     );
 
     const user = result.rows[0];
