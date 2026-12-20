@@ -5,7 +5,28 @@ const fs = require('fs');
 const path = require('path');
 const pool = require('../db'); // Assuming you have a db.js file for database connection
 const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
-const { generateAccessToken, generateRefreshToken, verifyRefreshToken, generateEmailToken, generatePasswordResetToken } = require('../utilities/tokenUtils');
+const {
+  generateAccessToken,
+  generateRefreshToken,
+  verifyRefreshToken,
+  generateEmailToken,
+  generatePasswordResetToken,
+  getRefreshTokenMaxAgeMs,
+} = require('../utilities/tokenUtils');
+
+function getRefreshCookieOptions(maxAgeMs) {
+  const isProd = process.env.NODE_ENV === 'production';
+  const base = {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
+    path: '/',
+  };
+  if (typeof maxAgeMs === 'number') {
+    base.maxAge = maxAgeMs;
+  }
+  return base;
+}
 const { sendVerificationEmail, sendWelcomeEmail, sendPasswordResetEmail } = require('../utilities/emailUtils');
 const { createSignedNdaPdf, verifyNdaPdfIntegrity } = require('../utilities/ndaGenerator');
 const { extractClientIp } = require('../utilities/ipUtils');
@@ -620,20 +641,16 @@ exports.login = async (req, res) => {
 
     const accessToken = generateAccessToken({ userId: user.id, role: user.role });
     const refreshToken = generateRefreshToken({ userId: user.id, role: user.role });
+    const refreshTtlMs = getRefreshTokenMaxAgeMs();
+    const refreshExpiresAt = new Date(Date.now() + refreshTtlMs);
 
     await pool.query(
-      `INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, NOW() + INTERVAL '7 days')`,
-      [user.id, refreshToken]
+      `INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, $3)`,
+      [user.id, refreshToken, refreshExpiresAt]
     );
 
     return res
-      .cookie('refreshToken', refreshToken, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
-        path: '/',
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      })
+      .cookie('refreshToken', refreshToken, getRefreshCookieOptions(refreshTtlMs))
       .status(200)
       .json({
         success: true,
@@ -652,30 +669,54 @@ exports.login = async (req, res) => {
 };
 
 exports.refresh = async (req, res) => {
-  const { refreshToken } = req.cookies;
-  if (!refreshToken) return res.status(401).json({
-    success: false,
-    message: 'No refresh token provided',
-    error: { code: 'NO_REFRESH_TOKEN' },
-    data: {},
-  });
+  const { refreshToken } = req.cookies || {};
+  if (!refreshToken) {
+    return res.status(401).json({
+      success: false,
+      message: 'No refresh token provided',
+      error: { code: 'NO_REFRESH_TOKEN' },
+      data: {},
+    });
+  }
 
+  let payload;
   try {
-    const payload = verifyRefreshToken(refreshToken);
-    const result = await pool.query(
-      `SELECT * FROM refresh_tokens WHERE token = $1 AND revoked = FALSE AND expires_at > NOW()`,
-      [refreshToken]
-    );
-
-    if (result.rowCount === 0) return res.status(401).json({
+    payload = verifyRefreshToken(refreshToken);
+  } catch (err) {
+    res.clearCookie('refreshToken', getRefreshCookieOptions());
+    return res.status(401).json({
       success: false,
       message: 'Invalid refresh token',
       error: { code: 'INVALID_REFRESH_TOKEN' },
       data: {},
     });
+  }
 
-    const userCheck = await pool.query(`SELECT id FROM users WHERE id = $1`, [payload.userId]);
+  const dbClient = await pool.connect();
+  try {
+    await dbClient.query('BEGIN');
+
+    const tokenRes = await dbClient.query(
+      `SELECT id, user_id, revoked, expires_at FROM refresh_tokens WHERE token = $1 FOR UPDATE`,
+      [refreshToken]
+    );
+
+    const tokenRow = tokenRes.rows[0];
+    if (!tokenRow || tokenRow.revoked || new Date(tokenRow.expires_at) <= new Date()) {
+      await dbClient.query('ROLLBACK');
+      res.clearCookie('refreshToken', getRefreshCookieOptions());
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid refresh token',
+        error: { code: 'INVALID_REFRESH_TOKEN' },
+        data: {},
+      });
+    }
+
+    const userCheck = await dbClient.query(`SELECT id, role FROM users WHERE id = $1`, [payload.userId]);
     if (userCheck.rowCount === 0) {
+      await dbClient.query('ROLLBACK');
+      res.clearCookie('refreshToken', getRefreshCookieOptions());
       return res.status(401).json({
         success: false,
         message: 'Account no longer exists',
@@ -684,53 +725,82 @@ exports.refresh = async (req, res) => {
       });
     }
 
-    const accessToken = generateAccessToken({ userId: payload.userId, role: payload.role });
+    // Rotate refresh token: revoke the used token and issue a fresh persistent session token
+    const revokeRes = await dbClient.query(
+      `UPDATE refresh_tokens SET revoked = TRUE WHERE id = $1 AND revoked = FALSE RETURNING id`,
+      [tokenRow.id]
+    );
+    if (revokeRes.rowCount === 0) {
+      await dbClient.query('ROLLBACK');
+      res.clearCookie('refreshToken', getRefreshCookieOptions());
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid refresh token',
+        error: { code: 'INVALID_REFRESH_TOKEN' },
+        data: {},
+      });
+    }
 
-    return res.status(200).json({
-      success: true,
-      message: 'Token refreshed',
-      data: { accessToken },
-    });
+    const userRow = userCheck.rows[0];
+    const accessToken = generateAccessToken({ userId: userRow.id, role: userRow.role });
+    const newRefreshToken = generateRefreshToken({ userId: userRow.id, role: userRow.role });
+    const refreshTtlMs = getRefreshTokenMaxAgeMs();
+    const refreshExpiresAt = new Date(Date.now() + refreshTtlMs);
+
+    await dbClient.query(
+      `INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, $3)`,
+      [userRow.id, newRefreshToken, refreshExpiresAt]
+    );
+
+    await dbClient.query('COMMIT');
+
+    return res
+      .cookie('refreshToken', newRefreshToken, getRefreshCookieOptions(refreshTtlMs))
+      .status(200)
+      .json({
+        success: true,
+        message: 'Token refreshed',
+        data: { accessToken },
+      });
   } catch (err) {
-    return res.status(401).json({
+    try {
+      await dbClient.query('ROLLBACK');
+    } catch (rbErr) {
+      // Ignore rollback errors
+    }
+    console.error('Token refresh error:', err);
+    return res.status(500).json({
       success: false,
-      message: 'Invalid refresh token',
-      error: { code: 'INVALID_REFRESH_TOKEN' },
+      message: 'Failed to refresh session',
+      error: { code: 'SERVER_ERROR' },
       data: {},
     });
+  } finally {
+    dbClient.release();
   }
 };
 
 exports.logout = async (req, res) => {
-  const { refreshToken } = req.cookies;
-  if (!refreshToken) return res.status(401).json({
-    success: false,
-    message: 'No refresh token provided',
-    error: { code: 'NO_REFRESH_TOKEN' },
-    data: {},
-  });
+  const { refreshToken } = req.cookies || {};
 
-  try {
-    await pool.query(
-      `UPDATE refresh_tokens SET revoked = TRUE WHERE token = $1`,
-      [refreshToken]
-    );
-  } catch (err) {
-    console.error('Logout error:', err);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to revoke refresh token',
-      error: { code: 'SERVER_ERROR' },
-      data: {},
-    });
+  if (refreshToken) {
+    try {
+      await pool.query(
+        `UPDATE refresh_tokens SET revoked = TRUE WHERE token = $1`,
+        [refreshToken]
+      );
+    } catch (err) {
+      console.error('Logout error:', err);
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to revoke refresh token',
+        error: { code: 'SERVER_ERROR' },
+        data: {},
+      });
+    }
   }
 
-  res.clearCookie('refreshToken', {
-    httpOnly: true,
-    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    path: '/',
-  });
+  res.clearCookie('refreshToken', getRefreshCookieOptions());
   return res.status(200).json({
     success: true,
     message: 'Logged out successfully',
