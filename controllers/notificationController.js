@@ -9,10 +9,14 @@ exports.getNotifications = async (req, res) => {
               recipient.avatar_url AS recipient_avatar,
               actor.username AS actor_name,
               actor.avatar_url AS actor_avatar,
-              actor.id AS actor_id
+              actor.id AS actor_id,
+              CASE WHEN invitation.status = 'pending' AND invitation.expires_at <= NOW() THEN 'expired'
+                   ELSE invitation.status END AS invitation_status
          FROM notifications n
     LEFT JOIN users recipient ON n.user_id = recipient.id
     LEFT JOIN users actor ON n.actor_id = actor.id
+    LEFT JOIN community_invitations invitation
+           ON n.type = 'community_invitation' AND invitation.id = n.reference_id AND invitation.invited_user_id = n.user_id
         WHERE n.user_id = $1
      ORDER BY n.timestamp DESC`,
       [userId]
@@ -24,7 +28,10 @@ exports.getNotifications = async (req, res) => {
       post_id: n.post_id,
       link: n.link,
       reference_id: n.reference_id || null,
-      metadata: n.metadata || null,
+      // An invitation that is gone was deleted with its community
+      metadata: n.type === 'community_invitation'
+        ? { ...n.metadata, invitationStatus: n.invitation_status || 'no longer available' }
+        : n.metadata || null,
       read: n.read,
       timestamp: n.timestamp,
       recipient: {
@@ -40,7 +47,7 @@ exports.getNotifications = async (req, res) => {
     res.json(notifications);
   } catch (err) {
     console.error('Error fetching notifications:', err);
-    res.status(500).json({ message: 'Failed to fetch notifications', error: err.message });
+    res.status(500).json({ message: 'Failed to fetch notifications' });
   }
 };
 

@@ -2,6 +2,7 @@ const pool = require('../db');
 const { parseId, setLike } = require('../utilities/likes');
 const { getMentionedIds, resolveMentions } = require('../utilities/mentions');
 const { isAllowedByPreferences } = require('../utilities/notificationUtils');
+const { canTakePart, filterWhoCanSee, getPostAccess } = require('../utilities/postAccess');
 const { sendNotificationToUser } = require('../socket/socketManager');
 
 const MAX_COMMENT_LENGTH = 10000;
@@ -63,10 +64,16 @@ exports.toggleComment = async (req, res) => {
 };
 
 exports.getAllComments = async (req, res) => {
-  const { postId } = req.params;
+  const postId = parseId(req.params.postId);
   const userId = req.user.userId; // Get the current logged-in user's ID
+  if (!postId) return res.status(404).json({ message: 'Post not found' });
 
   try {
+    const access = await getPostAccess(postId, userId);
+    if (!access) return res.status(404).json({ message: 'Post not found' });
+    if (access === 'read') {
+      return res.status(403).json({ message: 'Only members of this community can see the comments.', code: 'MEMBERS_ONLY' });
+    }
     const { rows } = await pool.query(`
       SELECT ${COMMENT_COLUMNS},
         EXISTS (SELECT 1 FROM comment_likes cl WHERE cl.comment_id = c.id AND cl.user_id = $2) AS liked
@@ -107,8 +114,8 @@ async function notifyAboutComment({ content, postId, userId, post }) {
     const actorRes = await pool.query('SELECT username FROM users WHERE id = $1', [userId]);
     const actorName = actorRes.rows[0]?.username || 'Someone';
 
-    // Only notify if the commenter is not the author
-    if (post.author_id !== userId && await isAllowedByPreferences(post.author_id, 'comment')) {
+    // Only notify if the commenter is not the author, and the author still has access
+    if (post.author_id !== userId && (await filterWhoCanSee(postId, [post.author_id])).length && await isAllowedByPreferences(post.author_id, 'comment')) {
       const text = `${actorName} commented on your post "${post.title}"`;
       await pool.query(
         `INSERT INTO notifications (user_id, actor_id, type, text, post_id, read, timestamp)
@@ -151,6 +158,7 @@ async function notifyAboutComment({ content, postId, userId, post }) {
           continue;
         }
         if (mentionedUserId === userId) continue; // don't notify self
+        if (!(await filterWhoCanSee(postId, [mentionedUserId])).length) continue;
 
         try {
           if (await isAllowedByPreferences(mentionedUserId, 'mention')) {
@@ -202,7 +210,7 @@ exports.createComment = async (req, res) => {
     const content = await resolveMentions(rawContent);
     const { rows } = await pool.query(
       `WITH target AS (
-         SELECT id, author_id, title FROM posts WHERE id = $1
+         SELECT id, author_id, title FROM posts WHERE id = $1 AND ${canTakePart('posts', '$2')}
        ), earlier AS (
          SELECT * FROM comments
          WHERE post_id = $1 AND user_id = $2 AND content = $3

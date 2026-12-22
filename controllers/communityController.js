@@ -54,6 +54,36 @@ async function createAndEmitNotification({ userId, actorId, type, text, link, re
   }
 }
 
+const NOT_FOUND = { error: 'Community not found', code: 'COMMUNITY_NOT_FOUND' };
+
+/** ?status=&limit=&offset= of a list. Unknown values fall back to the first page of everything. */
+function readPage(query, statuses) {
+  const whole = (value, fallback, max) => (/^\d{1,6}$/.test(String(value ?? '')) ? Math.min(Number(value), max) : fallback);
+  return {
+    status: statuses.includes(query.status) ? query.status : null,
+    limit: Math.max(whole(query.limit, 20, 100), 1),
+    offset: whole(query.offset, 0, 100000),
+  };
+}
+
+/** The community of the request when the user manages it. Otherwise answers the request and resolves to null. */
+async function requireManager(req, res, message) {
+  const comm = await resolveCommunity(req.params.id);
+  if (!comm) {
+    res.status(404).json(NOT_FOUND);
+    return null;
+  }
+  const { isManager } = await communityAccessModel.getUserCommunityRole(comm.id, req.user.userId);
+  if (!isManager) {
+    res.status(403).json({ error: message, code: 'FORBIDDEN' });
+    return null;
+  }
+  return comm;
+}
+
+/** The id from the URL, or null when it cannot be one. */
+const readId = (value) => (/^[1-9]\d{0,9}$/.test(value) && Number(value) <= 2147483647 ? Number(value) : null);
+
 const MAX_RULES = 50;
 const MAX_RULE_LENGTH = 500;
 
@@ -356,14 +386,16 @@ exports.getAllCommunities = async (req, res) => {
       // console.log('Fetched communities:', communities);
       res.json(communities);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      console.error('Error fetching communities:', err);
+      res.status(500).json({ error: 'Failed to fetch communities' });
     }
 };
 
 exports.getCommunitiesForUser = async (req, res) => {
   try {
-    const userId = req.params.userId;
-    const communities = await communityModel.getJoinedCommunitiesForUser(userId);
+    const userId = readId(req.params.userId);
+    if (!userId) return res.json([]);
+    const communities = await communityModel.getJoinedCommunitiesForUser(userId, req.user.userId);
     if (!communities) return res.status(404).json({ error: 'No communities found for this user' });
     res.json(communities);
   } catch (err) {
@@ -381,22 +413,14 @@ const OWNER_CANNOT_LEAVE = {
 exports.joinCommunity = async (req, res) => {
   try {
     const community = await resolveCommunity(req.params.id);
-    if (!community) return res.status(404).json({ error: 'Community not found' });
+    if (!community) return res.status(404).json(NOT_FOUND);
 
-    if ((community.privacy || 'public') === 'private') {
-      return res.status(403).json({
-        error: 'This is a private community. Please submit a join request or accept an invitation.',
-        code: 'PRIVATE_COMMUNITY_APPROVAL_REQUIRED',
-      });
-    }
-
-    const added = await membershipModel.addMember(community.id, req.user.userId);
+    const added = await communityAccessModel.joinPublicCommunity(community.id, req.user.userId);
     const membership = await membershipModel.getMembership(community.id, req.user.userId);
     res.json({ message: 'Joined the community', ...membership });
     if (added) chatEvents.emitToCommunity(community.id, 'memberJoined', { member: membership.member });
   } catch (err) {
-    console.error('Error joining community:', err);
-    res.status(500).json({ error: 'Could not join the community. Please try again.' });
+    sendAccessError(res, err, 'Could not join the community. Please try again.');
   }
 };
 
@@ -405,7 +429,7 @@ exports.leaveCommunity = async (req, res) => {
   try {
     const { userId } = req.user;
     const community = await resolveCommunity(req.params.id);
-    if (!community) return res.status(404).json({ error: 'Community not found' });
+    if (!community) return res.status(404).json(NOT_FOUND);
     if (community.created_by === userId) return res.status(409).json(OWNER_CANNOT_LEAVE);
 
     if (await membershipModel.removeMember(community.id, userId)) await endMembership(userId, community.id);
@@ -443,40 +467,16 @@ exports.searchMembersForMention = async (req, res) => {
 exports.getCommunityById = async (req, res) => {
   try {
     const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
-    if (!community) return res.status(404).json({ error: 'Community not found' });
+    if (!community) return res.status(404).json(NOT_FOUND);
 
-    const privacy = community.privacy || 'public';
-    if (privacy === 'private' && !community.joined) {
-      return res.json({
-        id: community.id,
-        name: community.name,
-        slug: community.slug,
-        tagline: community.tagline,
-        description: community.description,
-        banner_url: community.banner_url,
-        logo_url: community.logo_url,
-        tags: community.tags,
-        members: community.members,
-        privacy,
-        joined: false,
-        current_user_role: null,
-        join_request_status: community.join_request_status || null,
-        pending_invitation_id: community.pending_invitation_id || null,
-        is_private_restricted: true,
-        posts: [],
-        chatrooms: [],
-        rules: [],
-      });
-    }
+    const restricted = communityModel.isRestrictedFor(community, req.user.userId);
+    const posts = await communityModel.getCommunityPosts(community, req.user.userId, { isMember: !restricted });
+    if (restricted) return res.json({ ...communityModel.toPreview(community), posts });
 
-    const communityPosts = await communityModel.getCommunityPosts(community.created_by, req.user.userId);
-    community.posts = communityPosts;
-    community.privacy = privacy;
-    community.is_private_restricted = false;
-
-    res.json(community);
+    res.json({ ...community, posts, privacy: community.privacy || 'public', is_private_restricted: false });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Error fetching community:', err);
+    res.status(500).json({ error: 'Failed to fetch community' });
   }
 };
 
@@ -499,7 +499,7 @@ exports.updateCommunityRules = async (req, res) => {
       `UPDATE communities SET rules = $1 WHERE id = $2 RETURNING rules`,
       [JSON.stringify(rules), req.communityId]
     );
-    if (!rows.length) return res.status(404).json({ error: 'Community not found' });
+    if (!rows.length) return res.status(404).json(NOT_FOUND);
     res.json({ message: 'Community Rules updated', rules: rows[0].rules });
   } catch (err) {
     console.error('Error updating community rules:', err);
@@ -511,10 +511,10 @@ exports.deleteCommunity = async (req, res) => {
   console.log('🟢 deleteCommunity controller triggered');
   try {
     const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
-    if (!community) return res.status(404).json({ error: 'Community not found' });
+    if (!community) return res.status(404).json(NOT_FOUND);
     const communityId = community.id;
     console.log('Fetched community for deletion:', community);
-    if (!community) return res.status(404).json({ error: 'Community not found' });
+    if (!community) return res.status(404).json(NOT_FOUND);
     // Deleting a community also deletes its chat history, so only its creator or an admin may do it.
     if (community.created_by !== req.user.userId && community.current_user_role !== 'admin') {
       return res.status(403).json({ error: 'Only community admins can delete this community.' });
@@ -542,13 +542,13 @@ exports.deleteCommunity = async (req, res) => {
 exports.getCommunityMembers = async (req, res) => {
   try {
     const comm = await resolveCommunity(req.params.id);
-    if (!comm) return res.status(404).json({ error: 'Community not found' });
+    if (!comm) return res.status(404).json(NOT_FOUND);
     const communityId = comm.id;
 
     if ((comm.privacy || 'public') === 'private') {
       const perm = await communityAccessModel.getUserCommunityRole(communityId, req.user.userId);
       if (!perm.isMember) {
-        return res.status(403).json({ error: 'You must be a member of this private community to view its members.' });
+        return res.status(403).json({ error: 'You must be a member of this private community to view its members.', code: 'MEMBERS_ONLY' });
       }
     }
 
@@ -578,7 +578,7 @@ exports.getCommunityMembers = async (req, res) => {
 // Remove a member from a community (admin only)
 exports.removeCommunityMember = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  if (!comm) return res.status(404).json(NOT_FOUND);
   const communityId = comm.id;
   const userId = req.params.userId;
   const actingUserId = req.user.userId;
@@ -613,7 +613,7 @@ exports.removeCommunityMember = async (req, res) => {
 // Promote a member to moderator (admin only)
 exports.promoteToModerator = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  if (!comm) return res.status(404).json(NOT_FOUND);
   const communityId = comm.id;
   const userId = req.params.userId;
   const actingUserId = req.user.userId;
@@ -658,7 +658,7 @@ exports.promoteToModerator = async (req, res) => {
 // Demote a moderator to member (admin only)
 exports.demoteToMember = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  if (!comm) return res.status(404).json(NOT_FOUND);
   const communityId = comm.id;
   const userId = req.params.userId;
   const actingUserId = req.user.userId;
@@ -695,7 +695,7 @@ exports.demoteToMember = async (req, res) => {
 // Report a message or member
 exports.createReport = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  if (!comm) return res.status(404).json(NOT_FOUND);
   const communityId = comm.id;
   const { reportedType, reportedId, reason, gotReported } = req.body;
   const userId = req.user.userId;
@@ -726,7 +726,7 @@ exports.createReport = async (req, res) => {
 // Get all open reports for a community (admin/moderator only)
 exports.getReports = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  if (!comm) return res.status(404).json(NOT_FOUND);
   const communityId = comm.id;
   const userId = req.user.userId;
   const roleRes = await pool.query(
@@ -746,7 +746,7 @@ exports.getReports = async (req, res) => {
 // Resolve a report (admin/moderator only)
 exports.resolveReport = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  if (!comm) return res.status(404).json(NOT_FOUND);
   const communityId = comm.id;
   const { reportId } = req.params;
   const userId = req.user.userId;
@@ -785,7 +785,7 @@ exports.resolveReport = async (req, res) => {
 // Revoke (delete) a report (reporter only)
 exports.revokeReport = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  if (!comm) return res.status(404).json(NOT_FOUND);
   const communityId = comm.id;
   const { reportId } = req.params;
   const userId = req.user.userId;
@@ -954,7 +954,7 @@ exports.updateGeneralSettings = async (req, res) => {
     }
     const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
     if (!community) {
-      return res.status(404).json({ error: 'Community not found' });
+      return res.status(404).json(NOT_FOUND);
     }
     // Same people the settings page lets edit: the creator and admins
     if (community.created_by !== req.user.userId && community.current_user_role !== 'admin') {
@@ -973,12 +973,18 @@ exports.updateGeneralSettings = async (req, res) => {
       slug = await generateUniqueSlug(name, communityId);
     }
 
-    const updateResult = await pool.query(
-      `UPDATE communities SET name = $1, description = $2, tagline = $3, tags = $4, slug = $5, privacy = $6 WHERE id = $7 RETURNING *`,
-      [name, description, tagline, tags, slug, nextPrivacy, communityId]
-    );
-    console.log('Community updated successfully:', updateResult.rows[0]);
-    res.json({ community: updateResult.rows[0] });
+    await inTransaction(async (client) => {
+      const { rows: [current] } = await client.query('SELECT privacy FROM communities WHERE id = $1 FOR UPDATE', [communityId]);
+      await client.query(
+        `UPDATE communities SET name = $1, description = $2, tagline = $3, tags = $4, slug = $5, privacy = $6 WHERE id = $7`,
+        [name, description, tagline, tags, slug, nextPrivacy, communityId]
+      );
+      // Posts were public because the community was. Nobody chose to show them to visitors of a private one.
+      if (nextPrivacy === 'private' && current?.privacy !== 'private') {
+        await client.query(`UPDATE posts SET visibility = 'members' WHERE community_id = $1`, [communityId]);
+      }
+    });
+    res.json({ community: await communityModel.getCommunityById(communityId, req.user.userId) });
   } catch (err) {
     console.error('❌ Update General Community Settings Error:', err);
     res.status(500).json({ error: 'Internal server error' });
@@ -990,7 +996,7 @@ exports.updateGeneralSettings = async (req, res) => {
 exports.requestToJoin = async (req, res) => {
   try {
     const comm = await resolveCommunity(req.params.id);
-    if (!comm) return res.status(404).json({ error: 'Community not found' });
+    if (!comm) return res.status(404).json(NOT_FOUND);
     const { request, community, alreadyPending } = await communityAccessModel.submitJoinRequest(
       comm.id,
       req.user.userId
@@ -1011,9 +1017,11 @@ exports.requestToJoin = async (req, res) => {
               actorId: req.user.userId,
               type: 'community_join_request',
               text: `${actorName} requested to join ${community.name}.`,
-              link: `/app/community/${community.slug || community.id}/settings`,
+              link: `/app/community/${community.slug || community.id}/settings?tab=join-requests`,
               referenceId: request.id,
-              metadata: { communityId: community.id, communityName: community.name, requestId: request.id },
+              metadata: {
+                communityId: community.id, communitySlug: community.slug, communityName: community.name, requestId: request.id,
+              },
             })
           )
       );
@@ -1030,25 +1038,33 @@ exports.requestToJoin = async (req, res) => {
 
 exports.getJoinRequests = async (req, res) => {
   try {
-    const comm = await resolveCommunity(req.params.id);
-    if (!comm) return res.status(404).json({ error: 'Community not found' });
-    const perm = await communityAccessModel.getUserCommunityRole(comm.id, req.user.userId);
-    if (!perm.isManager) {
-      return res.status(403).json({ error: 'Only community owners, admins, and moderators can view join requests.' });
-    }
-    const requests = await communityAccessModel.listJoinRequests(comm.id);
-    res.json({ requests });
+    const comm = await requireManager(req, res, 'Only community owners, admins, and moderators can view join requests.');
+    if (!comm) return;
+    const page = readPage(req.query, ['pending', 'approved', 'rejected', 'cancelled']);
+    res.json(await communityAccessModel.listJoinRequests(comm.id, page));
   } catch (err) {
     sendAccessError(res, err, 'Failed to fetch join requests');
+  }
+};
+
+/** A community's invitations with their statistics, for the people who can invite. */
+exports.getCommunityInvitations = async (req, res) => {
+  try {
+    const comm = await requireManager(req, res, 'Only community owners, admins, and moderators can view invitations.');
+    if (!comm) return;
+    const page = readPage(req.query, ['pending', 'accepted', 'declined', 'expired', 'revoked']);
+    res.json(await communityAccessModel.listCommunityInvitations(comm.id, page));
+  } catch (err) {
+    sendAccessError(res, err, 'Failed to fetch invitations');
   }
 };
 
 exports.approveJoinRequest = async (req, res) => {
   try {
     const comm = await resolveCommunity(req.params.id);
-    if (!comm) return res.status(404).json({ error: 'Community not found' });
-    const requestId = Number(req.params.requestId);
-    if (!Number.isInteger(requestId)) return res.status(400).json({ error: 'Invalid request ID' });
+    if (!comm) return res.status(404).json(NOT_FOUND);
+    const requestId = readId(req.params.requestId);
+    if (!requestId) return res.status(400).json({ error: 'Invalid request ID' });
 
     const { request, added, community } = await communityAccessModel.approveJoinRequest(
       comm.id,
@@ -1066,7 +1082,7 @@ exports.approveJoinRequest = async (req, res) => {
       text: `Your request to join ${community?.name || 'the community'} was approved.`,
       link: `/app/community/${community?.slug || comm.id}`,
       referenceId: request.id,
-      metadata: { communityId: comm.id, communityName: community?.name },
+      metadata: { communityId: comm.id, communitySlug: community?.slug, communityName: community?.name },
     });
     res.json({ success: true, message: 'Join request approved.', request });
   } catch (err) {
@@ -1077,9 +1093,9 @@ exports.approveJoinRequest = async (req, res) => {
 exports.rejectJoinRequest = async (req, res) => {
   try {
     const comm = await resolveCommunity(req.params.id);
-    if (!comm) return res.status(404).json({ error: 'Community not found' });
-    const requestId = Number(req.params.requestId);
-    if (!Number.isInteger(requestId)) return res.status(400).json({ error: 'Invalid request ID' });
+    if (!comm) return res.status(404).json(NOT_FOUND);
+    const requestId = readId(req.params.requestId);
+    if (!requestId) return res.status(400).json({ error: 'Invalid request ID' });
 
     const { request, community } = await communityAccessModel.rejectJoinRequest(
       comm.id,
@@ -1091,9 +1107,9 @@ exports.rejectJoinRequest = async (req, res) => {
       actorId: req.user.userId,
       type: 'community_join_rejected',
       text: `Your request to join ${community?.name || 'the community'} was declined.`,
-      link: '/app/explore-communities',
+      link: `/app/community/${community?.slug || comm.id}`,
       referenceId: request.id,
-      metadata: { communityId: comm.id, communityName: community?.name },
+      metadata: { communityId: comm.id, communitySlug: community?.slug, communityName: community?.name },
     });
     res.json({ success: true, message: 'Join request rejected.', request });
   } catch (err) {
@@ -1105,8 +1121,8 @@ exports.rejectJoinRequest = async (req, res) => {
 
 exports.getInvitableCommunities = async (req, res) => {
   try {
-    const targetUserId = Number(req.params.targetUserId);
-    if (!Number.isInteger(targetUserId)) return res.status(400).json({ error: 'Invalid target user ID' });
+    const targetUserId = readId(req.params.targetUserId);
+    if (!targetUserId) return res.status(400).json({ error: 'Invalid target user ID' });
     const communities = await communityAccessModel.listInvitableCommunities(req.user.userId, targetUserId);
     res.json({ communities });
   } catch (err) {
@@ -1117,9 +1133,9 @@ exports.getInvitableCommunities = async (req, res) => {
 exports.inviteUserToCommunity = async (req, res) => {
   try {
     const comm = await resolveCommunity(req.params.id);
-    if (!comm) return res.status(404).json({ error: 'Community not found' });
-    const invitedUserId = Number(req.body?.invitedUserId);
-    if (!Number.isInteger(invitedUserId)) return res.status(400).json({ error: 'invitedUserId is required' });
+    if (!comm) return res.status(404).json(NOT_FOUND);
+    const invitedUserId = readId(String(req.body?.invitedUserId ?? ''));
+    if (!invitedUserId) return res.status(400).json({ error: 'invitedUserId is required' });
 
     const { invitation, community } = await communityAccessModel.createInvitation({
       communityId: comm.id,
@@ -1168,8 +1184,8 @@ exports.getMyInvitations = async (req, res) => {
 
 exports.acceptInvitation = async (req, res) => {
   try {
-    const invitationId = Number(req.params.invitationId);
-    if (!Number.isInteger(invitationId)) return res.status(400).json({ error: 'Invalid invitation ID' });
+    const invitationId = readId(req.params.invitationId);
+    if (!invitationId) return res.status(400).json({ error: 'Invalid invitation ID' });
 
     const { invitation, community, added } = await communityAccessModel.acceptInvitation(
       invitationId,
@@ -1188,11 +1204,15 @@ exports.acceptInvitation = async (req, res) => {
       actorId: req.user.userId,
       type: 'community_invitation_response',
       text: `${recipientRow?.name || 'A user'} accepted your invitation to join ${community.name}.`,
-      link: `/app/community/${community.slug || community.id}`,
+      link: `/app/community/${community.slug || community.id}/settings?tab=invitations`,
       referenceId: invitation.id,
-      metadata: { communityId: community.id, invitationId: invitation.id, status: 'accepted' },
+      metadata: {
+        communityId: community.id, communitySlug: community.slug, communityName: community.name,
+        invitationId: invitation.id, status: 'accepted',
+      },
     });
-    res.json({ success: true, message: `Joined ${community.name}.`, invitation, community });
+    const { member, ...membership } = await membershipModel.getMembership(community.id, req.user.userId);
+    res.json({ success: true, message: `Joined ${community.name}.`, invitation, community, membership: { ...membership, member } });
   } catch (err) {
     sendAccessError(res, err, 'Failed to accept invitation');
   }
@@ -1200,8 +1220,8 @@ exports.acceptInvitation = async (req, res) => {
 
 exports.declineInvitation = async (req, res) => {
   try {
-    const invitationId = Number(req.params.invitationId);
-    if (!Number.isInteger(invitationId)) return res.status(400).json({ error: 'Invalid invitation ID' });
+    const invitationId = readId(req.params.invitationId);
+    if (!invitationId) return res.status(400).json({ error: 'Invalid invitation ID' });
 
     const { invitation, community } = await communityAccessModel.declineInvitation(
       invitationId,
@@ -1216,9 +1236,12 @@ exports.declineInvitation = async (req, res) => {
       actorId: req.user.userId,
       type: 'community_invitation_response',
       text: `${recipientRow?.name || 'A user'} declined your invitation to join ${community?.name || 'the community'}.`,
-      link: `/app/community/${community?.slug || invitation.community_id}`,
+      link: `/app/community/${community?.slug || invitation.community_id}/settings?tab=invitations`,
       referenceId: invitation.id,
-      metadata: { communityId: invitation.community_id, invitationId: invitation.id, status: 'declined' },
+      metadata: {
+        communityId: invitation.community_id, communitySlug: community?.slug, communityName: community?.name,
+        invitationId: invitation.id, status: 'declined',
+      },
     });
     res.json({ success: true, message: 'Invitation declined.', invitation });
   } catch (err) {
@@ -1228,8 +1251,8 @@ exports.declineInvitation = async (req, res) => {
 
 exports.revokeInvitation = async (req, res) => {
   try {
-    const invitationId = Number(req.params.invitationId);
-    if (!Number.isInteger(invitationId)) return res.status(400).json({ error: 'Invalid invitation ID' });
+    const invitationId = readId(req.params.invitationId);
+    if (!invitationId) return res.status(400).json({ error: 'Invalid invitation ID' });
     const { invitation } = await communityAccessModel.revokeInvitation(invitationId, req.user.userId);
     res.json({ success: true, message: 'Invitation revoked.', invitation });
   } catch (err) {

@@ -16,7 +16,7 @@ const isCommunityMember = async (req, res, next) => {
 
     const comm = await resolveCommunity(communityParam);
     if (!comm) {
-      return res.status(404).json({ error: 'Community not found' });
+      return res.status(404).json({ error: 'Community not found', code: 'COMMUNITY_NOT_FOUND' });
     }
 
     const result = await pool.query(
@@ -25,7 +25,7 @@ const isCommunityMember = async (req, res, next) => {
     );
 
     if (result.rows.length === 0) {
-      return res.status(403).json({ error: 'You are not a member of this community' });
+      return res.status(403).json({ error: 'You are not a member of this community', code: 'NOT_A_MEMBER' });
     }
 
     req.isMember = true;

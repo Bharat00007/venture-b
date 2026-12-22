@@ -45,6 +45,7 @@ router.get('/:id/join-requests', authMiddleware, communityController.getJoinRequ
 router.post('/:id/join-requests/:requestId/approve', authMiddleware, communityController.approveJoinRequest);
 router.post('/:id/join-requests/:requestId/reject', authMiddleware, communityController.rejectJoinRequest);
 router.post('/:id/invitations', authMiddleware, communityController.inviteUserToCommunity);
+router.get('/:id/invitations', authMiddleware, communityController.getCommunityInvitations);
 router.put('/:id/toggle-status', authMiddleware, communityController.toggleCommunityJoinStatus);
 
 // Admin actions

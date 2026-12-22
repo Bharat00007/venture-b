@@ -1,7 +1,40 @@
 const pool = require('../db');
+const { canSeePost } = require('../utilities/postAccess');
 
 // Counted from the memberships. Replaces the stored counter of c.*, which can drift.
 const MEMBER_COUNT = '(SELECT COUNT(*) FROM community_members m WHERE m.community_id = c.id)::int AS members';
+
+/**
+ * All that somebody who is not a member may know about a private community. Everything
+ * is listed by name, so that a new column stays private until it is added here.
+ */
+const toPreview = (row) => ({
+  id: row.id,
+  name: row.name,
+  slug: row.slug,
+  tagline: row.tagline,
+  description: row.description,
+  banner_url: row.banner_url,
+  logo_url: row.logo_url,
+  tags: row.tags,
+  members: row.members,
+  created_at: row.created_at,
+  privacy: 'private',
+  joined: false,
+  current_user_role: null,
+  join_request_status: row.join_request_status || null,
+  pending_invitation_id: row.pending_invitation_id || null,
+  is_private_restricted: true,
+  chatrooms: [],
+  rules: [],
+});
+exports.toPreview = toPreview;
+
+/** The creator belongs to the community even if their membership row is missing. */
+const isRestrictedFor = (row, userId) => (
+  row.privacy === 'private' && !row.joined && String(row.created_by) !== String(userId)
+);
+exports.isRestrictedFor = isRestrictedFor;
 
 // Updated to match DB schema: supports slug column, default chatrooms
 exports.createCommunity = async ({ name, description, tagline, tags, created_by, banner_url = null, logo_url = null, chatrooms, slug = null }) => {
@@ -49,16 +82,13 @@ exports.getAllCommunities = async (userId) => {
     [userId]
   );
 
-  return result.rows.map((row) => ({
-    ...row,
-    privacy: row.privacy || 'public',
-    // Never expose private chatroom names in discovery for non-members
-    chatrooms: row.privacy === 'private' && !row.joined ? [] : row.chatrooms,
-    rules: row.privacy === 'private' && !row.joined ? [] : row.rules,
-  }));
+  return result.rows.map((row) => (
+    isRestrictedFor(row, userId) ? toPreview(row) : { ...row, privacy: row.privacy || 'public' }
+  ));
 };
 
-exports.getJoinedCommunitiesForUser = async (userId) => {
+/** The communities a user is in, as far as the viewer may know. */
+exports.getJoinedCommunitiesForUser = async (userId, viewerId) => {
   const result = await pool.query(
     `
     SELECT 
@@ -71,10 +101,13 @@ exports.getJoinedCommunitiesForUser = async (userId) => {
       c.id = cm.community_id
     WHERE 
       cm.user_id = $1
-    ORDER BY 
+      -- which private communities somebody is in is known to their other members only
+      AND (c.privacy = 'public' OR c.created_by = $2 OR EXISTS (
+        SELECT 1 FROM community_members v WHERE v.community_id = c.id AND v.user_id = $2))
+    ORDER BY
       c.created_at DESC
     `,
-    [userId]
+    [userId, viewerId]
   );
 
   return result.rows;
@@ -121,25 +154,35 @@ exports.getCommunityById = async (idOrSlug, userId) => {
   return result.rows[0];
 };
 
-exports.getCommunityPosts = async (creatorId, viewerId) => {
+const MAX_COMMUNITY_POSTS = 100;
+
+/**
+ * The posts on a community's page, newest first. Visitors of a private community get only
+ * the posts that were made public. Everybody else also gets the general posts of the
+ * community's creator, which the page has always shown.
+ */
+exports.getCommunityPosts = async (community, viewerId, { isMember }) => {
+  const publicOnly = !isMember && community.privacy === 'private';
   const result = await pool.query(
     `
-    SELECT 
-      p.*, 
-      u.username AS author_name, 
+    SELECT
+      p.*,
+      u.username AS author_name,
       u.avatar_url AS author_avatar,
       EXISTS (SELECT 1 FROM post_likes pl WHERE pl.post_id = p.id AND pl.user_id = $2) AS liked,
       EXISTS (SELECT 1 FROM post_bookmarks pb WHERE pb.post_id = p.id AND pb.user_id = $2) AS bookmarked
-    FROM 
+    FROM
       posts p
-    JOIN 
+    JOIN
       users u ON p.author_id = u.id
-    WHERE 
-      p.author_id = $1
-    ORDER BY 
+    WHERE
+      (p.community_id = $1 AND ${canSeePost('p', '$2')})
+      OR ($3 AND p.community_id IS NULL AND p.author_id = $4)
+    ORDER BY
       p.timestamp DESC
+    LIMIT ${MAX_COMMUNITY_POSTS}
     `,
-    [creatorId, viewerId]
+    [community.id, viewerId, !publicOnly, community.created_by]
   );
 
   return result.rows;

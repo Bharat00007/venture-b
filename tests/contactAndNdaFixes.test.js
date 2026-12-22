@@ -202,7 +202,7 @@ describe('NDA registration failure & transaction rollback paths', () => {
     email: 'founder@example.com',
     fullName: 'Alice Founder',
     password: 'StrongPassword123!',
-    role: 'founder',
+    role: 'entrepreneur',
     address: '123 Startup Lane, Nagpur',
     contactNo: '9876543210',
     countryCode: 'IN',

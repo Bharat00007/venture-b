@@ -3,6 +3,9 @@ const uploadFileToR2 = require('../utilities/uploadFilesToR2'); // Assuming you 
 const path = require('path');
 const { retryOnConflict } = require('../utilities/transaction');
 const { parseId, setLike } = require('../utilities/likes');
+const { randomUUID } = require('crypto');
+const { canSeePost, filterWhoCanSee } = require('../utilities/postAccess');
+const { getUserCommunityRole } = require('../models/communityAccessModel');
 
 // What the viewer ($1) did with each post. Every post list returns both, so that
 // all views show the same state.
@@ -14,6 +17,26 @@ const VIEWER_STATE = `
           SELECT 1 FROM post_bookmarks WHERE post_bookmarks.post_id = posts.id AND post_bookmarks.user_id = $1
         ) AS bookmarked`;
 
+/**
+ * The community a new post is for, and who may see it. Null for a general post.
+ * Resolves to { error, status } when the user may not post it like that.
+ */
+async function resolvePostCommunity({ community_id: rawId, visibility }, userId) {
+  if (rawId === undefined || rawId === null || rawId === '') return null;
+  const communityId = parseId(rawId);
+  const access = communityId && await getUserCommunityRole(communityId, userId);
+  if (!access?.exists) return { status: 404, error: 'Community not found' };
+  if (!access.isMember) return { status: 403, error: 'Only members can post in this community.' };
+
+  const isPrivate = access.privacy === 'private';
+  const chosen = visibility || (isPrivate ? 'members' : 'public');
+  if (!['members', 'public'].includes(chosen)) return { status: 400, error: 'Visibility must be members or public.' };
+  if (isPrivate && chosen === 'public' && !access.isManager) {
+    return { status: 403, error: 'Only admins and moderators can make a post of a private community public.' };
+  }
+  return { communityId, visibility: chosen };
+}
+
 exports.createPost = async (req, res) => {
   const { title, description: content, tags, type } = req.body;
   const user = req.user;
@@ -23,26 +46,31 @@ exports.createPost = async (req, res) => {
   }
 
   try {
+    const target = await resolvePostCommunity(req.body, user.userId);
+    if (target?.error) return res.status(target.status).json({ message: target.error });
+
     // Step 1: Create post without image first
     const initialPost = await pool.query(
-      `INSERT INTO posts (title, description, author_id, tags, image, type) 
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      `INSERT INTO posts (title, description, author_id, tags, image, type, community_id, visibility)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
       [
         title,
         content,
         user.userId,
         tags?.split(',').map(tag => tag.trim()).filter(Boolean),
         null, // no image yet
-        type
+        type,
+        target?.communityId ?? null,
+        target?.visibility ?? 'members',
       ]
     );
 
     const post = initialPost.rows[0];
     let imageUrl = null;
 
-    // Step 2: If file exists, upload image using postId as key
+    // Step 2: Upload the image. Its address must not be guessable: storage serves it to anyone who knows it
     if (req.file) {
-      const keyName = `posts/${post.id}${path.extname(req.file.originalname)}`;
+      const keyName = `posts/${post.id}-${randomUUID()}${path.extname(req.file.originalname).toLowerCase()}`;
       imageUrl = await uploadFileToR2(req.file.path, keyName, req.file.mimetype);
       // ************* FOR PRODUCTION, REMOVE THIS LINE *************
       // await pool.query(
@@ -120,6 +148,7 @@ exports.createPost = async (req, res) => {
 
         if (!mentionedUserId) continue;
         if (mentionedUserId === user.userId) continue;
+        if (!(await filterWhoCanSee(post.id, [mentionedUserId])).length) continue;
 
         try {
           if (await isAllowedByPreferences(mentionedUserId, 'mention')) {
@@ -237,6 +266,8 @@ exports.getAllPosts = async (req, res) => {
         users.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM posts
       LEFT JOIN users ON posts.author_id = users.id
+      -- posts of a community are shown on its page
+      WHERE posts.community_id IS NULL
       ORDER BY posts.timestamp DESC
     `, [userId]);
 
@@ -256,10 +287,10 @@ exports.toggleBookmark = async (req, res) => {
   const remove = () => pool.query('DELETE FROM post_bookmarks WHERE post_id = $1 AND user_id = $2', [postId, userId]);
   const add = () => pool.query(
     `WITH added AS (
-       INSERT INTO post_bookmarks (post_id, user_id) SELECT id, $2 FROM posts WHERE id = $1
+       INSERT INTO post_bookmarks (post_id, user_id) SELECT id, $2 FROM posts WHERE id = $1 AND ${canSeePost('posts', '$2')}
        ON CONFLICT (post_id, user_id) DO NOTHING
      )
-     SELECT 1 FROM posts WHERE id = $1`,
+     SELECT 1 FROM posts WHERE id = $1 AND ${canSeePost('posts', '$2')}`,
     [postId, userId]
   );
 
@@ -310,7 +341,7 @@ ${VIEWER_STATE}
       FROM comments
       JOIN posts ON comments.post_id = posts.id
       LEFT JOIN users ON posts.author_id = users.id
-      WHERE comments.user_id = $1
+      WHERE comments.user_id = $1 AND ${canSeePost('posts', '$1')}
       ORDER BY posts.timestamp DESC
     `, [userId]);
     res.json(posts.rows);
@@ -330,7 +361,7 @@ exports.getLikedPosts = async (req, res) => {
       FROM post_likes
       JOIN posts ON post_likes.post_id = posts.id
       LEFT JOIN users ON posts.author_id = users.id
-      WHERE post_likes.user_id = $1
+      WHERE post_likes.user_id = $1 AND ${canSeePost('posts', '$1')}
       ORDER BY posts.timestamp DESC
     `, [userId]);
     res.json(posts.rows);
@@ -349,7 +380,7 @@ exports.getBookmarks = async (req, res) => {
        FROM post_bookmarks
        JOIN posts ON post_bookmarks.post_id = posts.id
        LEFT JOIN users ON posts.author_id = users.id
-       WHERE post_bookmarks.user_id = $1
+       WHERE post_bookmarks.user_id = $1 AND ${canSeePost('posts', '$1')}
        ORDER BY posts.timestamp DESC`,
       [userId]
     );
@@ -361,11 +392,13 @@ exports.getBookmarks = async (req, res) => {
 };
 
 exports.incrementViewCount = async (req, res) => {
-  const { postId } = req.params;
+  const postId = parseId(req.params.postId);
   const userId = req.user.userId;
-  // console.log(req.user);
+  if (!postId) return res.status(404).json({ error: 'Post not found' });
 
   try {
+    if (!(await filterWhoCanSee(postId, [userId])).length) return res.status(404).json({ error: 'Post not found' });
+
     // Check if user already viewed this post
     const existingView = await pool.query(
       `SELECT * FROM post_views WHERE post_id = $1 AND user_id = $2`,
@@ -406,9 +439,13 @@ exports.incrementViewCount = async (req, res) => {
 };
 
 exports.getPostById = async (req, res) => {
-  const { postId } = req.params;
+  const postId = parseId(req.params.postId);
+  if (!postId) return res.status(404).json({ error: 'Post not found' });
   try {
-    const result = await pool.query(`SELECT posts.*,${VIEWER_STATE} FROM posts WHERE id = $2`, [req.user.userId, postId]);
+    const result = await pool.query(
+      `SELECT posts.*,${VIEWER_STATE} FROM posts WHERE id = $2 AND ${canSeePost('posts', '$1')}`,
+      [req.user.userId, postId]
+    );
 
     if (result.rowCount === 0) {
       return res.status(404).json({ error: 'Post not found' });
@@ -435,7 +472,7 @@ exports.getUserPostViews = async (req, res) => {
       FROM post_views pv
       JOIN posts ON pv.post_id = posts.id
       JOIN users u ON posts.author_id = u.id
-      WHERE pv.user_id = $1
+      WHERE pv.user_id = $1 AND ${canSeePost('posts', '$1')}
         AND posts.timestamp >= NOW() - INTERVAL '7 days'
       ORDER BY pv.timestamp DESC
       `,
@@ -462,7 +499,7 @@ exports.getPublicProfilePosts = async (req, res) => {
         users.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM posts
       LEFT JOIN users ON posts.author_id = users.id
-      WHERE posts.author_id = $2
+      WHERE posts.author_id = $2 AND ${canSeePost('posts', '$1')}
       ORDER BY posts.timestamp DESC
     `, [req.user.userId, userId]);
     res.json(posts.rows);

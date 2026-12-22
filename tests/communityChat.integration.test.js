@@ -1038,9 +1038,10 @@ jest.mock('../utilities/uploadFilesToR2', () => Object.assign((...args) => mockU
     beforeEach(async () => {
       await pool.query(`UPDATE users SET password = $1, role = 'explorer' WHERE id = $2`, [await bcrypt.hash(PASSWORD, 4), users.member2.id]);
     });
+    afterAll(() => pool.query(`UPDATE users SET username = 'member2', full_name = 'member2 user' WHERE id = $1`, [users.member2.id]));
 
     test('nobody can give themselves the admin role', async () => {
-      const update = (body) => api('put', '/api/profile', 'member2').send({ fullName: 'member2 user', ...body });
+      const update = (body) => api('put', '/api/profile', 'member2').send({ fullName: 'Second Member', ...body });
       for (const forbidden of ['admin', 'moderator', 'superuser', 'Admin']) {
         const res = await update({ role: forbidden });
         expect([res.status, res.body.error?.code]).toEqual([400, 'INVALID_ROLE']);
