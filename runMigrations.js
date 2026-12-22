@@ -1,15 +1,6 @@
-const { Pool } = require('pg');
 const fs = require('fs');
 const path = require('path');
-require('dotenv').config();
-
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: {
-    ca: fs.readFileSync('root.crt').toString(),
-    rejectUnauthorized: false,
-  },
-});
+const pool = require('./db');
 
 async function runMigrations() {
   const client = await pool.connect();
@@ -24,7 +15,7 @@ async function runMigrations() {
     console.log('✅ Migrations completed successfully!');
   } catch (err) {
     console.error('❌ Migration failed:', err);
-    process.exit(1);
+    process.exitCode = 1;
   } finally {
     client.release();
     await pool.end();

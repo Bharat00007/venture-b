@@ -4,8 +4,10 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const pool = require('../db'); // Assuming you have a db.js file for database connection
 const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
+const { inTransaction, endTransaction } = require('../utilities/transaction');
 const {
   generateAccessToken,
   generateRefreshToken,
@@ -304,167 +306,138 @@ exports.register = async (req, res) => {
     let ndaDocumentUrl = null;
     let ndaBuffer = null;
 
-    const dbClient = await pool.connect();
-    let transactionCommitted = false;
+    const userAgent = req.get('User-Agent') || 'Unknown';
+    const safeSignatureSrc = typeof ndaSignatureImage === 'string' && ndaSignatureImage.startsWith('data:image/')
+      ? ndaSignatureImage
+      : (ndaSignatureImage ? `data:image/png;base64,${ndaSignatureImage.replace(/[^A-Za-z0-9+/=]/g, '')}` : '');
 
-    try {
-      await dbClient.query('BEGIN');
+    const tmpDir = path.join(__dirname, '..', 'tmp');
+    if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+    const fileName = `nda-${Date.now()}-${randomUUID()}.pdf`;
+    const localFile = path.join(tmpDir, fileName);
+    const r2ObjectKey = `nda/${fileName}`;
+    let uploadedR2Key = null;
 
-      const insertUser = await dbClient.query(
-        `INSERT INTO users (email, username, full_name, password, role, company_name, industry, years_experience, is_verified, email_verification_token, nda_signed_name, nda_signature_image, nda_signed_at, nda_valid_until, address, contact_no, signature_method, nda_version)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::timestamptz, $14::timestamptz, $15, $16, $17, $18) RETURNING *`,
-        [
-          email,
-          normalizedFullName,
-          normalizedFullName,
-          hashed,
-          role,
-          companyName || null,
-          industry || null,
-          yearsExperience === '' ? null : yearsExperience,
-          false,
-          emailToken,
-          trimmedNdaSignedName,
-          signatureBuffer,
-          initialValidity.signedAtIso,
-          initialValidity.validUntilIso,
-          address || null,
-          normalizedContactNo || null,
-          normalizedSignatureMethod,
-          requestedNdaVersion,
-        ]
-      );
-
-      const user = insertUser.rows[0];
-      if (!user) {
-        await dbClient.query('ROLLBACK');
-        return res.status(500).json({
-          success: false,
-          message: 'User registration failed',
-          error: { code: 'SERVER_ERROR' },
-          data: {},
-        });
-      }
-
-      const persistedValidity = buildNdaValidityMetadata(
-        user.nda_signed_at || initialValidity.signedAtDate,
-        user.nda_valid_until || initialValidity.validUntilDate
-      );
-
-      const userAgent = req.get('User-Agent') || 'Unknown';
-      const safeSignatureSrc = typeof ndaSignatureImage === 'string' && ndaSignatureImage.startsWith('data:image/')
-        ? ndaSignatureImage
-        : (ndaSignatureImage ? `data:image/png;base64,${ndaSignatureImage.replace(/[^A-Za-z0-9+/=]/g, '')}` : '');
-
-      const tmpDir = path.join(__dirname, '..', 'tmp');
-      if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
-      const fileName = `nda-${user.id}-${Date.now()}.pdf`;
-      const localFile = path.join(tmpDir, fileName);
-      const r2ObjectKey = `nda/${fileName}`;
-      let uploadedR2Key = null;
-
-      const cleanupLocalFile = () => {
-        if (fs.existsSync(localFile)) {
-          try {
-            fs.unlinkSync(localFile);
-          } catch (cleanupErr) {
-            // Ignore temp cleanup errors
-          }
-        }
-      };
-
-      const rollbackRegistration = async () => {
+    const cleanupLocalFile = () => {
+      if (fs.existsSync(localFile)) {
         try {
-          await dbClient.query('ROLLBACK');
-        } catch (rbErr) {
-          console.error('Failed to rollback registration transaction:', rbErr.message);
+          fs.unlinkSync(localFile);
+        } catch (cleanupErr) {
+          // Ignore temp cleanup errors
         }
-        cleanupLocalFile();
-        if (uploadedR2Key && typeof uploadFilesToR2.deleteFromR2 === 'function') {
-          try {
-            await uploadFilesToR2.deleteFromR2(uploadedR2Key);
-          } catch (r2CleanupErr) {
-            console.error('Failed to clean up orphaned NDA object from R2:', r2CleanupErr.message);
-          }
+      }
+    };
+
+    const discardNdaFiles = async () => {
+      cleanupLocalFile();
+      if (uploadedR2Key && typeof uploadFilesToR2.deleteFromR2 === 'function') {
+        try {
+          await uploadFilesToR2.deleteFromR2(uploadedR2Key);
+        } catch (r2CleanupErr) {
+          console.error('Failed to clean up orphaned NDA object from R2:', r2CleanupErr.message);
         }
-      };
-
-      // 1. Generate full signed NDA PDF with authoritative DB-persisted timestamps, 2-year validity, and IP
-      try {
-        await createSignedNdaPdf({
-          signerName: trimmedNdaSignedName,
-          email,
-          contactNo: normalizedContactNo || contactNo,
-          address,
-          signedAt: persistedValidity.signedDateIso,
-          signedTime: persistedValidity.signedTimeUtc,
-          signedAtTimestamp: persistedValidity.signedAtDate,
-          validUntilTimestamp: persistedValidity.validUntilDate,
-          ipAddress: detectedIp,
-          ipVerified: isIpVerified,
-          signatureMethod: normalizedSignatureMethod,
-          signatureImage: safeSignatureSrc,
-          documentVersion: requestedNdaVersion,
-        }, localFile);
-      } catch (genError) {
-        console.error('❌ NDA PDF Generation Failed:', genError);
-        await rollbackRegistration();
-        return res.status(500).json({
-          success: false,
-          message: 'Failed to generate signed NDA document. Please try again.',
-          error: { code: 'NDA_GENERATION_FAILED' },
-          data: {},
-        });
       }
+    };
 
-      // 2. Perform Content Integrity Verification against the canonical NDA version & certificate metadata
-      try {
-        const verification = await verifyNdaPdfIntegrity(localFile, {
-          documentVersion: requestedNdaVersion,
-          signerName: trimmedNdaSignedName,
-          address,
-          expectedSignedDisplayDate: persistedValidity.signedDisplayDate,
-          expectedValidUntilDisplayDate: persistedValidity.validUntilDisplayDate,
-          expectedIpAddress: detectedIp,
-        });
-        console.log('✓ NDA Content Integrity Verified:', verification.message);
-      } catch (integrityError) {
-        console.error('❌ NDA Content Integrity Check Failed:', integrityError);
-        await rollbackRegistration();
-        return res.status(500).json({
-          success: false,
-          message: 'Failed to verify signed NDA document content integrity. Please try again.',
-          error: { code: 'NDA_INTEGRITY_FAILED' },
-          data: {},
-        });
+    // 1. Generate full signed NDA PDF with the timestamps that are stored with the account, 2-year validity, and IP
+    try {
+      await createSignedNdaPdf({
+        signerName: trimmedNdaSignedName,
+        email,
+        contactNo: normalizedContactNo || contactNo,
+        address,
+        signedAt: initialValidity.signedDateIso,
+        signedTime: initialValidity.signedTimeUtc,
+        signedAtTimestamp: initialValidity.signedAtDate,
+        validUntilTimestamp: initialValidity.validUntilDate,
+        ipAddress: detectedIp,
+        ipVerified: isIpVerified,
+        signatureMethod: normalizedSignatureMethod,
+        signatureImage: safeSignatureSrc,
+        documentVersion: requestedNdaVersion,
+      }, localFile);
+    } catch (genError) {
+      console.error('❌ NDA PDF Generation Failed:', genError);
+      await discardNdaFiles();
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to generate signed NDA document. Please try again.',
+        error: { code: 'NDA_GENERATION_FAILED' },
+        data: {},
+      });
+    }
+
+    // 2. Perform Content Integrity Verification against the canonical NDA version & certificate metadata
+    try {
+      const verification = await verifyNdaPdfIntegrity(localFile, {
+        documentVersion: requestedNdaVersion,
+        signerName: trimmedNdaSignedName,
+        address,
+        expectedSignedDisplayDate: initialValidity.signedDisplayDate,
+        expectedValidUntilDisplayDate: initialValidity.validUntilDisplayDate,
+        expectedIpAddress: detectedIp,
+      });
+      console.log('✓ NDA Content Integrity Verified:', verification.message);
+    } catch (integrityError) {
+      console.error('❌ NDA Content Integrity Check Failed:', integrityError);
+      await discardNdaFiles();
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to verify signed NDA document content integrity. Please try again.',
+        error: { code: 'NDA_INTEGRITY_FAILED' },
+        data: {},
+      });
+    }
+
+    // 3. Read into memory for email attachment and upload to Cloudflare R2
+    try {
+      if (fs.existsSync(localFile)) {
+        ndaBuffer = fs.readFileSync(localFile);
       }
+      ndaDocumentUrl = await uploadFilesToR2(localFile, r2ObjectKey, 'application/pdf');
+      uploadedR2Key = r2ObjectKey;
+    } catch (storageError) {
+      console.error('❌ NDA Document Storage Failed:', storageError);
+      await discardNdaFiles();
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to store signed NDA document. Please try again.',
+        error: { code: 'NDA_STORAGE_FAILED' },
+        data: {},
+      });
+    }
 
-      // 3. Read into memory for email attachment and upload to Cloudflare R2
-      try {
-        if (fs.existsSync(localFile)) {
-          ndaBuffer = fs.readFileSync(localFile);
-        }
-        ndaDocumentUrl = await uploadFilesToR2(localFile, r2ObjectKey, 'application/pdf');
-        uploadedR2Key = r2ObjectKey;
-      } catch (storageError) {
-        console.error('❌ NDA Document Storage Failed:', storageError);
-        await rollbackRegistration();
-        return res.status(500).json({
-          success: false,
-          message: 'Failed to store signed NDA document. Please try again.',
-          error: { code: 'NDA_STORAGE_FAILED' },
-          data: {},
-        });
-      }
-
-      // 4. Persist NDA URL and audit trail atomically inside the DB transaction
-      try {
-        await dbClient.query(
-          `UPDATE users SET nda_document_url = $1 WHERE id = $2`,
-          [ndaDocumentUrl, user.id]
+    // 4. Save the account and its audit trail together. Only now, because the steps above take
+    // seconds, and would keep a database connection busy that others are waiting for.
+    try {
+      await inTransaction(async (client) => {
+        const { rows: [user] } = await client.query(
+          `INSERT INTO users (email, username, full_name, password, role, company_name, industry, years_experience, is_verified, email_verification_token, nda_signed_name, nda_signature_image, nda_signed_at, nda_valid_until, address, contact_no, signature_method, nda_version, nda_document_url)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::timestamptz, $14::timestamptz, $15, $16, $17, $18, $19) RETURNING id`,
+          [
+            email,
+            normalizedFullName,
+            normalizedFullName,
+            hashed,
+            role,
+            companyName || null,
+            industry || null,
+            yearsExperience === '' ? null : yearsExperience,
+            false,
+            emailToken,
+            trimmedNdaSignedName,
+            signatureBuffer,
+            initialValidity.signedAtIso,
+            initialValidity.validUntilIso,
+            address || null,
+            normalizedContactNo || null,
+            normalizedSignatureMethod,
+            requestedNdaVersion,
+            ndaDocumentUrl,
+          ]
         );
 
-        await dbClient.query(
+        await client.query(
           `INSERT INTO nda_signatures (user_id, signed_name, signature_image, signature_method, signed_at, valid_until, ip_address, ip_verified, ip_source, user_agent, nda_document_url, address, contact_no, document_version)
            VALUES ($1,$2,$3,$4,$5::timestamptz,$6::timestamptz,$7,$8,$9,$10,$11,$12,$13,$14)`,
           [
@@ -472,8 +445,8 @@ exports.register = async (req, res) => {
             trimmedNdaSignedName,
             signatureBuffer,
             normalizedSignatureMethod,
-            persistedValidity.signedAtIso,
-            persistedValidity.validUntilIso,
+            initialValidity.signedAtIso,
+            initialValidity.validUntilIso,
             detectedIp,
             isIpVerified,
             ipSource,
@@ -484,51 +457,41 @@ exports.register = async (req, res) => {
             requestedNdaVersion,
           ]
         );
-
-        await dbClient.query('COMMIT');
-        transactionCommitted = true;
-      } catch (dbCommitError) {
-        await rollbackRegistration();
-        throw dbCommitError;
-      }
-
-      cleanupLocalFile();
-
-      try {
-        await sendVerificationEmail(email, normalizedFullName, emailToken);
-        await sendWelcomeEmail(email, normalizedFullName, ndaBuffer);
-      } catch (emailErr) {
-        console.error('Failed to send verification email:', emailErr);
-        if (process.env.NODE_ENV === 'test') {
-          console.warn('Test mode: ignoring email send failure to external SMTP server');
-        } else {
-          return res.status(500).json({
-            success: false,
-            message: 'Failed to send verification email',
-            error: { code: 'EMAIL_SEND_ERROR' },
-            data: {},
-          });
-        }
-      }
-
-      return res.status(201).json({
-        success: true,
-        message: 'Registration successful. Please verify your email.',
-        data: {
-          fullName: normalizedFullName,
-          ndaDocumentUrl,
-          ndaVersion: requestedNdaVersion,
-          ndaValidUntil: persistedValidity.validUntilIso,
-        },
       });
-    } catch (txError) {
-      if (!transactionCommitted) {
-        try { await dbClient.query('ROLLBACK'); } catch (rbErr) {}
-      }
-      throw txError;
-    } finally {
-      dbClient.release();
+    } catch (dbError) {
+      await discardNdaFiles();
+      throw dbError;
     }
+
+    cleanupLocalFile();
+
+    try {
+      await sendVerificationEmail(email, normalizedFullName, emailToken);
+      await sendWelcomeEmail(email, normalizedFullName, ndaBuffer);
+    } catch (emailErr) {
+      console.error('Failed to send verification email:', emailErr);
+      if (process.env.NODE_ENV === 'test') {
+        console.warn('Test mode: ignoring email send failure to external SMTP server');
+      } else {
+        return res.status(500).json({
+          success: false,
+          message: 'Failed to send verification email',
+          error: { code: 'EMAIL_SEND_ERROR' },
+          data: {},
+        });
+      }
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: 'Registration successful. Please verify your email.',
+      data: {
+        fullName: normalizedFullName,
+        ndaDocumentUrl,
+        ndaVersion: requestedNdaVersion,
+        ndaValidUntil: initialValidity.validUntilIso,
+      },
+    });
   } catch (err) {
     if (err && err.code === '23505') {
       return res.status(409).json({
@@ -738,6 +701,7 @@ exports.refresh = async (req, res) => {
   }
 
   const dbClient = await pool.connect();
+  let failed = false;
   try {
     await dbClient.query('BEGIN');
 
@@ -808,11 +772,7 @@ exports.refresh = async (req, res) => {
         data: { accessToken },
       });
   } catch (err) {
-    try {
-      await dbClient.query('ROLLBACK');
-    } catch (rbErr) {
-      // Ignore rollback errors
-    }
+    failed = true;
     console.error('Token refresh error:', err);
     return res.status(500).json({
       success: false,
@@ -821,7 +781,7 @@ exports.refresh = async (req, res) => {
       data: {},
     });
   } finally {
-    dbClient.release();
+    await endTransaction(dbClient, failed);
   }
 };
 

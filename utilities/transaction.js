@@ -16,20 +16,29 @@ async function retryOnConflict(fn) {
   }
 }
 
+/**
+ * Gives a transaction's connection back. After an error the transaction is undone first, and
+ * where even that fails the connection is closed: its next user would be inside the old transaction.
+ */
+async function endTransaction(client, failed) {
+  let broken;
+  if (failed) await client.query('ROLLBACK').catch((err) => { broken = err; });
+  client.release(broken);
+}
+
 /** Runs fn(client) in a transaction, retried on conflicts. */
 const inTransaction = (fn) => retryOnConflict(async () => {
   const client = await pool.connect();
+  let failed = true;
   try {
     await client.query('BEGIN');
     const result = await fn(client);
     await client.query('COMMIT');
+    failed = false;
     return result;
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw err;
   } finally {
-    client.release();
+    await endTransaction(client, failed);
   }
 });
 
-module.exports = { retryOnConflict, inTransaction };
+module.exports = { retryOnConflict, inTransaction, endTransaction };

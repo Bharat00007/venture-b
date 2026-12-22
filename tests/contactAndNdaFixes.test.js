@@ -155,7 +155,12 @@ describe('NDA registration failure & transaction rollback paths', () => {
     });
     const dbClientRelease = jest.fn();
     const deleteFromR2 = jest.fn().mockResolvedValue(undefined);
+    // Files and emails take seconds. No database connection may be kept meanwhile.
+    const freeConnection = () => expect(dbClientRelease).toHaveBeenCalledTimes(connect.mock.calls.length);
+    const connect = jest.fn(async () => ({ query: dbClientQuery, release: dbClientRelease }));
+    const sendEmail = jest.fn(async () => freeConnection());
     const uploadFilesToR2 = jest.fn(async () => {
+      freeConnection();
       if (r2Error) throw r2Error;
       return 'https://cdn.example.com/nda/nda-999.pdf';
     });
@@ -164,10 +169,7 @@ describe('NDA registration failure & transaction rollback paths', () => {
     jest.isolateModules(() => {
       jest.doMock('../db', () => ({
         query: jest.fn(async () => ({ rows: [] })),
-        connect: jest.fn(async () => ({
-          query: dbClientQuery,
-          release: dbClientRelease,
-        })),
+        connect,
       }));
       jest.doMock('../utilities/ndaGenerator', () => ({
         createSignedNdaPdf: jest.fn(async () => {
@@ -181,8 +183,8 @@ describe('NDA registration failure & transaction rollback paths', () => {
       }));
       jest.doMock('../utilities/uploadFilesToR2', () => uploadFilesToR2);
       jest.doMock('../utilities/emailUtils', () => ({
-        sendVerificationEmail: jest.fn().mockResolvedValue(undefined),
-        sendWelcomeEmail: jest.fn().mockResolvedValue(undefined),
+        sendVerificationEmail: sendEmail,
+        sendWelcomeEmail: sendEmail,
         sendPasswordResetEmail: jest.fn().mockResolvedValue(undefined),
       }));
 
@@ -195,7 +197,7 @@ describe('NDA registration failure & transaction rollback paths', () => {
       });
     });
 
-    return { app, dbClientQuery, dbClientRelease, uploadFilesToR2, deleteFromR2 };
+    return { app, dbClientQuery, dbClientRelease, uploadFilesToR2, deleteFromR2, sendEmail };
   }
 
   const validPayload = {
@@ -212,7 +214,18 @@ describe('NDA registration failure & transaction rollback paths', () => {
     ndaVersion: 'v2.0',
   };
 
-  test('rolls back DB and returns NDA_GENERATION_FAILED when PDF generation fails', async () => {
+  test('keeps no database connection while it stores the NDA and sends the emails', async () => {
+    const { app, dbClientQuery, sendEmail } = setupIsolatedRegisterApp({});
+
+    const res = await request(app).post('/api/auth/register').send(validPayload);
+
+    expect(res.status).toBe(201);
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    await Promise.all(sendEmail.mock.results.map(({ value }) => value));
+    expect(dbClientQuery).toHaveBeenLastCalledWith('COMMIT');
+  });
+
+  test('saves nothing and returns NDA_GENERATION_FAILED when PDF generation fails', async () => {
     const { app, dbClientQuery, uploadFilesToR2 } = setupIsolatedRegisterApp({
       pdfError: new Error('PhantomJS Auto configuration failed at /secret/path'),
     });
@@ -223,11 +236,11 @@ describe('NDA registration failure & transaction rollback paths', () => {
     expect(res.body.success).toBe(false);
     expect(res.body.error.code).toBe('NDA_GENERATION_FAILED');
     expect(JSON.stringify(res.body)).not.toContain('/secret/path');
-    expect(dbClientQuery).toHaveBeenCalledWith('ROLLBACK');
+    expect(dbClientQuery).not.toHaveBeenCalled(); // the account is saved last
     expect(uploadFilesToR2).not.toHaveBeenCalled();
   });
 
-  test('rolls back DB and returns NDA_INTEGRITY_FAILED when integrity check fails', async () => {
+  test('saves nothing and returns NDA_INTEGRITY_FAILED when integrity check fails', async () => {
     const { app, dbClientQuery, uploadFilesToR2 } = setupIsolatedRegisterApp({
       integrityError: new Error('Canonical NDA integrity check failed'),
     });
@@ -237,11 +250,11 @@ describe('NDA registration failure & transaction rollback paths', () => {
     expect(res.status).toBe(500);
     expect(res.body.success).toBe(false);
     expect(res.body.error.code).toBe('NDA_INTEGRITY_FAILED');
-    expect(dbClientQuery).toHaveBeenCalledWith('ROLLBACK');
+    expect(dbClientQuery).not.toHaveBeenCalled(); // the account is saved last
     expect(uploadFilesToR2).not.toHaveBeenCalled();
   });
 
-  test('rolls back DB and returns NDA_STORAGE_FAILED when R2 upload fails', async () => {
+  test('saves nothing and returns NDA_STORAGE_FAILED when R2 upload fails', async () => {
     const { app, dbClientQuery, deleteFromR2 } = setupIsolatedRegisterApp({
       r2Error: new Error('R2 AccessDenied'),
     });
@@ -251,12 +264,12 @@ describe('NDA registration failure & transaction rollback paths', () => {
     expect(res.status).toBe(500);
     expect(res.body.success).toBe(false);
     expect(res.body.error.code).toBe('NDA_STORAGE_FAILED');
-    expect(dbClientQuery).toHaveBeenCalledWith('ROLLBACK');
+    expect(dbClientQuery).not.toHaveBeenCalled(); // the account is saved last
     expect(deleteFromR2).not.toHaveBeenCalled();
   });
 
   test('rolls back DB and deletes orphaned R2 PDF when DB audit insert fails after R2 upload', async () => {
-    const { app, dbClientQuery, deleteFromR2 } = setupIsolatedRegisterApp({
+    const { app, dbClientQuery, dbClientRelease, deleteFromR2 } = setupIsolatedRegisterApp({
       dbCommitError: new Error('DB connection lost during audit insert'),
     });
 
@@ -267,6 +280,7 @@ describe('NDA registration failure & transaction rollback paths', () => {
     expect(res.body.error.code).toBe('SERVER_ERROR');
     expect(dbClientQuery).toHaveBeenCalledWith('ROLLBACK');
     expect(deleteFromR2).toHaveBeenCalledTimes(1);
-    expect(deleteFromR2.mock.calls[0][0]).toMatch(/^nda\/nda-999-\d+\.pdf$/);
+    expect(dbClientRelease).toHaveBeenCalledTimes(1);
+    expect(deleteFromR2.mock.calls[0][0]).toMatch(/^nda\/nda-\d+-[0-9a-f-]{36}\.pdf$/);
   });
 });

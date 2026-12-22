@@ -7,7 +7,7 @@ const { redisClient } = require('../redis/redisClient');
 const uploadFilesToR2 = require('../utilities/uploadFilesToR2');
 const { resolveCommunity } = require('../utilities/slugUtils');
 const { isUserTokenRevoked } = require('../utilities/tokenRevocation');
-const { isAllowedByPreferences } = require('../utilities/notificationUtils');
+const { preferencesAllow } = require('../utilities/notificationUtils');
 const { getMentionedIds } = require('../utilities/mentions');
 const { checkCommunityMembership } = require('../middleware/communityMemberCheck');
 const chatrooms = require('../models/chatroomModel');
@@ -46,11 +46,14 @@ async function authorizeRoom(socket, { communityId, chatroomId }) {
 // 1) Persist a notification for every community member (respecting prefs)
 // 2) Emit realtime 'notification' events to online members via socketManager
 // Whoever is mentioned hears about that instead, unless they turned mentions off.
+// Two queries however many members there are: with some for each member, a single message in a
+// large community kept a connection busy for seconds.
 async function notifyMembers(community, message) {
   try {
     const { rows } = await pool.query(
-      `SELECT cm.user_id, COALESCE(s.mentions, TRUE) AS wants_mentions
+      `SELECT cm.user_id, COALESCE(s.mentions, TRUE) AS wants_mentions, u.notification_preferences
        FROM community_members cm
+       JOIN users u ON u.id = cm.user_id
        LEFT JOIN community_user_settings s ON s.community_id = cm.community_id AND s.user_id = cm.user_id
        WHERE cm.community_id = $1`,
       [community.id]
@@ -60,22 +63,35 @@ async function notifyMembers(community, message) {
     const messageNote = { type: 'community', text: `${message.userName} posted in ${community.name}`, link };
     const mentionNote = { type: 'mention', text: `${message.userName} mentioned you in ${community.name}`, link: `${link}/chat` };
 
-    for (const row of rows) {
-      const uid = String(row.user_id);
-      if (uid === message.userId) continue;
-      try {
-        const isMentioned = mentioned.has(row.user_id) && row.wants_mentions && await isAllowedByPreferences(uid, 'mention');
-        const note = isMentioned ? mentionNote : messageNote;
-        if (!isMentioned && !await isAllowedByPreferences(uid, 'community')) continue;
-        await pool.query(
-          `INSERT INTO notifications (user_id, actor_id, type, text, link, read, timestamp) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [uid, message.userId, note.type, note.text, note.link, false, new Date()]
-        );
-        if (userCommunities[uid]?.has(String(community.id))) {
-          sendNotificationToUser(uid, note);
-        }
-      } catch (err) {
-        console.error('Error notifying/persisting for community member', uid, err);
+    const mentionIds = [];
+    const messageIds = [];
+    for (const { user_id: id, wants_mentions: wantsMentions, notification_preferences: prefs } of rows) {
+      if (String(id) === message.userId) continue;
+      if (mentioned.has(id) && wantsMentions && preferencesAllow(prefs, 'mention')) mentionIds.push(id);
+      else if (preferencesAllow(prefs, 'community')) messageIds.push(id);
+    }
+    if (!mentionIds.length && !messageIds.length) return;
+
+    // Whoever deleted their account in the meantime is left out by the join
+    const { rows: saved } = await pool.query(
+      `INSERT INTO notifications (user_id, actor_id, type, text, link, read, timestamp)
+       SELECT u.id, $1, n.type, n.text, n.link, FALSE, $2
+       FROM (
+         SELECT UNNEST($3::int[]) AS user_id, $4::text AS type, $5::text AS text, $6::text AS link
+         UNION ALL
+         SELECT UNNEST($7::int[]), $8::text, $9::text, $10::text
+       ) n
+       JOIN users u ON u.id = n.user_id
+       RETURNING user_id, type`,
+      [
+        message.userId, new Date(),
+        mentionIds, mentionNote.type, mentionNote.text, mentionNote.link,
+        messageIds, messageNote.type, messageNote.text, messageNote.link,
+      ]
+    );
+    for (const { user_id: id, type } of saved) {
+      if (userCommunities[String(id)]?.has(String(community.id))) {
+        sendNotificationToUser(String(id), type === 'mention' ? mentionNote : messageNote);
       }
     }
   } catch (err) {

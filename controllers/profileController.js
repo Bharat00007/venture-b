@@ -5,6 +5,7 @@ const { validateFullName } = require('../utilities/fullNameUtils');
 const bcrypt = require('bcrypt');
 const { SELF_SELECTABLE_ROLES, isSelfSelectableRole } = require('../utilities/userRoles');
 const pool = require('../db');
+const { endTransaction } = require('../utilities/transaction');
 
 const ensurePrivacyColumns = async () => {
   try {
@@ -241,7 +242,7 @@ exports.deleteAccount = async (req, res) => {
 
   const userId = req.user.userId;
   const client = await pool.connect();
-  let deleted = false;
+  let failed = false;
 
   try {
     await client.query('BEGIN');
@@ -327,7 +328,15 @@ exports.deleteAccount = async (req, res) => {
     await client.query('DELETE FROM users WHERE id = $1', [userId]);
 
     await client.query('COMMIT');
-    deleted = true;
+  } catch (err) {
+    failed = true;
+    console.error('Error deleting account:', err);
+    return res.status(500).json({ success: false, message: 'Failed to delete account' });
+  } finally {
+    await endTransaction(client, failed);
+  }
+
+  try {
     await revokeUserAccessTokens(userId);
     await disconnectUser(userId);
 
@@ -339,12 +348,7 @@ exports.deleteAccount = async (req, res) => {
     });
     res.json({ success: true, message: 'Account deleted successfully' });
   } catch (err) {
-    if (!deleted) {
-      await client.query('ROLLBACK');
-    }
     console.error('Error deleting account:', err);
     res.status(500).json({ success: false, message: 'Failed to delete account' });
-  } finally {
-    client.release();
   }
 };

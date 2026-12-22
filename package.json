@@ -5,11 +5,15 @@
     "scripts": {
         "start": "node server.js",
         "db:migrate": "node migrations/runner.js",
+        "db:connections": "node utilities/checkDbConnections.js",
         "db:repair-owners": "node migrations/repairCommunityOwners.js",
         "db:import-chat": "node migrations/importRedisChatHistory.js",
         "chat:cleanup": "node jobs/chatroomCleanup.js",
         "nda:check": "node utilities/checkNdaPdf.js",
         "test": "jest --runInBand"
+    },
+    "jest": {
+        "setupFiles": ["./tests/helpers/limitPool.js"]
     },
     "keywords": [],
     "author": "",

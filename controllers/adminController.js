@@ -1,3 +1,5 @@
+const pool = require('../db');
+
 exports.adminDashboard = async (req, res) => {
   res.json({
     success: true,
@@ -6,3 +8,6 @@ exports.adminDashboard = async (req, res) => {
   });
 };
 
+exports.databasePool = (req, res) => {
+  res.set('Cache-Control', 'no-store').json({ success: true, pool: pool.monitor.getStats() });
+};

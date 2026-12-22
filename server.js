@@ -26,6 +26,7 @@ const { createSubscriber } = require('./redis/pubsub');
 const { setupChatHandlers } = require('./socket/chatHandler');
 const { CHAT_EVENTS_CHANNEL, communityKey, dispatchChatEvent } = require('./socket/chatEvents');
 const { startChatroomCleanup } = require('./jobs/chatroomCleanup');
+const { waitForDatabase } = require('./utilities/waitForDatabase');
 const { Server } = require('socket.io');
 
 const allowedOrigins = [
@@ -181,10 +182,11 @@ const startServer = async () => {
     });
 
     // 4. Database readiness / migrations
+    await waitForDatabase();
+    pool.monitor.startLogging();
     if (process.env.AUTO_RUN_MIGRATIONS === 'true' || process.env.NODE_ENV !== 'production') {
       await runMigrations({ silent: false });
     } else {
-      await pool.query('SELECT 1');
       console.log('✓ Database connection verified.');
     }
 
@@ -200,7 +202,36 @@ const startServer = async () => {
   }
 };
 
+const SHUTDOWN_TIMEOUT_MS = 10 * 1000;
+let shuttingDown = false;
+
+/** Finishes what is running, then closes every connection, so that none stays behind on the database. */
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received, shutting down`);
+  setTimeout(() => {
+    console.error('Shutdown took too long, stopping now');
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS).unref();
+
+  // No new connections. Resolves once the running requests are answered, which io.close() does not wait for.
+  const requestsDone = new Promise((resolve) => { server.close(resolve); });
+  await io.close();
+  await requestsDone;
+  await pool.end(); // waits for connections that are in use
+  await Promise.allSettled([subscriber, redisClient].filter((client) => client.isOpen).map((client) => client.close()));
+  console.log('Shutdown complete');
+  process.exit(0);
+}
+
 if (require.main === module) {
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, () => shutdown(signal).catch((err) => {
+      console.error('Shutdown failed:', err);
+      process.exit(1);
+    }));
+  }
   startServer();
 }
 
