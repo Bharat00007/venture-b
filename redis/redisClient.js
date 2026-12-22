@@ -8,6 +8,7 @@ const redisClient = createClient({
   socket: {
     tls: redisUrl.startsWith('rediss://'),
     rejectUnauthorized: true,
+    reconnectStrategy: (retries) => Math.min(retries * 200, 5000),
   },
 });
 
