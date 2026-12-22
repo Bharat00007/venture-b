@@ -6,10 +6,26 @@ const { isCommunityMember } = require('../middleware/communityMemberCheck');
 
 const multer = require('multer');
 
-const storage = multer.memoryStorage();
-const upload = multer({ storage });
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+
+// Banner and logo: the same limits as the other image uploads
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 2, fields: 20 },
+  fileFilter: (req, file, cb) => {
+    if (IMAGE_TYPES.includes(file.mimetype)) return cb(null, true);
+    const err = new Error('Only JPEG, PNG and WEBP images are allowed.');
+    err.status = 400;
+    return cb(err);
+  },
+});
 
 router.get('/', authMiddleware, communityController.getAllCommunities);
+router.get('/invitable/:targetUserId', authMiddleware, communityController.getInvitableCommunities);
+router.get('/invitations/mine', authMiddleware, communityController.getMyInvitations);
+router.post('/invitations/:invitationId/accept', authMiddleware, communityController.acceptInvitation);
+router.post('/invitations/:invitationId/decline', authMiddleware, communityController.declineInvitation);
+router.post('/invitations/:invitationId/revoke', authMiddleware, communityController.revokeInvitation);
 router.get('/all-communities/:userId', authMiddleware, communityController.getCommunitiesForUser);
 router.get('/:id', authMiddleware, communityController.getCommunityById);
 router.get('/:id/members', authMiddleware, communityController.getCommunityMembers);
@@ -24,6 +40,11 @@ router.get('/:id/chatrooms/:chatroomId/messages', authMiddleware, isCommunityMem
 router.get('/:id/members/mentions', authMiddleware, isCommunityMember, communityController.searchMembersForMention);
 router.post('/:id/join', authMiddleware, communityController.joinCommunity);
 router.post('/:id/leave', authMiddleware, communityController.leaveCommunity);
+router.post('/:id/join-requests', authMiddleware, communityController.requestToJoin);
+router.get('/:id/join-requests', authMiddleware, communityController.getJoinRequests);
+router.post('/:id/join-requests/:requestId/approve', authMiddleware, communityController.approveJoinRequest);
+router.post('/:id/join-requests/:requestId/reject', authMiddleware, communityController.rejectJoinRequest);
+router.post('/:id/invitations', authMiddleware, communityController.inviteUserToCommunity);
 router.put('/:id/toggle-status', authMiddleware, communityController.toggleCommunityJoinStatus);
 
 // Admin actions

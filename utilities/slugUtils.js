@@ -52,14 +52,14 @@ async function resolveCommunity(idOrSlug) {
 
   if (isNumeric) {
     const byId = await pool.query(
-      'SELECT id, slug, name, created_by FROM communities WHERE id = $1 LIMIT 1',
+      'SELECT id, slug, name, created_by, privacy FROM communities WHERE id = $1 LIMIT 1',
       [parseInt(str, 10)]
     );
     if (byId.rows.length > 0) return byId.rows[0];
   }
 
   const bySlug = await pool.query(
-    'SELECT id, slug, name, created_by FROM communities WHERE slug = $1 LIMIT 1',
+    'SELECT id, slug, name, created_by, privacy FROM communities WHERE slug = $1 LIMIT 1',
     [str]
   );
   if (bySlug.rows.length > 0) return bySlug.rows[0];

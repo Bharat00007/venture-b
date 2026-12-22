@@ -25,7 +25,18 @@ exports.getAllCommunities = async (userId) => {
       CASE 
         WHEN cm.user_id IS NOT NULL THEN true 
         ELSE false 
-      END AS joined
+      END AS joined,
+      (
+        SELECT jr.status FROM community_join_requests jr
+        WHERE jr.community_id = c.id AND jr.user_id = $1
+        ORDER BY jr.created_at DESC LIMIT 1
+      ) AS join_request_status,
+      (
+        SELECT ci.id FROM community_invitations ci
+        WHERE ci.community_id = c.id AND ci.invited_user_id = $1
+          AND ci.status = 'pending' AND ci.expires_at > NOW()
+        LIMIT 1
+      ) AS pending_invitation_id
     FROM 
       communities c
     LEFT JOIN 
@@ -38,7 +49,13 @@ exports.getAllCommunities = async (userId) => {
     [userId]
   );
 
-  return result.rows;
+  return result.rows.map((row) => ({
+    ...row,
+    privacy: row.privacy || 'public',
+    // Never expose private chatroom names in discovery for non-members
+    chatrooms: row.privacy === 'private' && !row.joined ? [] : row.chatrooms,
+    rules: row.privacy === 'private' && !row.joined ? [] : row.rules,
+  }));
 };
 
 exports.getJoinedCommunitiesForUser = async (userId) => {
@@ -76,7 +93,18 @@ exports.getCommunityById = async (idOrSlug, userId) => {
         WHEN cm.user_id IS NOT NULL THEN true 
         ELSE false 
       END AS joined,
-      cm.role AS current_user_role
+      cm.role AS current_user_role,
+      (
+        SELECT jr.status FROM community_join_requests jr
+        WHERE jr.community_id = c.id AND jr.user_id = $2
+        ORDER BY jr.created_at DESC LIMIT 1
+      ) AS join_request_status,
+      (
+        SELECT ci.id FROM community_invitations ci
+        WHERE ci.community_id = c.id AND ci.invited_user_id = $2
+          AND ci.status = 'pending' AND ci.expires_at > NOW()
+        LIMIT 1
+      ) AS pending_invitation_id
     FROM 
       communities c
     LEFT JOIN 

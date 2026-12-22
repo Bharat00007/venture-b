@@ -130,6 +130,14 @@ app.use((err, req, res, next) => {
       error: { code: 'INVALID_JSON' },
     });
   }
+  // Rejected uploads and other client mistakes are not server errors
+  if (err.name === 'MulterError') {
+    const tooLarge = err.code === 'LIMIT_FILE_SIZE';
+    return res.status(tooLarge ? 413 : 400).json({ error: tooLarge ? 'The file is too large (at most 5 MB).' : 'Invalid upload.' });
+  }
+  if (err.status >= 400 && err.status < 500) {
+    return res.status(err.status).json({ error: err.expose === false ? 'Invalid request' : err.message });
+  }
   console.error('🔥 Uncaught Server Error:', err);
   res.status(500).json({ error: 'Internal Server Error' });
 });

@@ -83,6 +83,20 @@ async function notifyMembers(community, message) {
   }
 }
 
+// Types that browsers may show. Anything else is stored as a plain download, so that a
+// file such as an HTML page or an SVG image is never displayed from the storage domain.
+const DISPLAYABLE_TYPES = new Set([
+  'image/jpeg', 'image/png', 'image/gif', 'image/webp',
+  'audio/webm', 'audio/ogg', 'audio/mpeg', 'audio/mp4', 'audio/wav', 'audio/x-wav',
+  'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime',
+  'application/pdf',
+]);
+
+const storedContentType = (requested) => {
+  const type = String(requested || '').split(';')[0].trim().toLowerCase();
+  return DISPLAYABLE_TYPES.has(type) ? type : 'application/octet-stream';
+};
+
 async function uploadAttachments(communityId, messageId, attachments) {
   const uploadDir = path.join(__dirname, '..', 'uploads');
   fs.mkdirSync(uploadDir, { recursive: true });
@@ -92,7 +106,7 @@ async function uploadAttachments(communityId, messageId, attachments) {
     const attachment = attachments[i];
     // ext is client input and ends up in a file path
     const ext = String(attachment.ext || 'pdf').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 'bin';
-    const contentType = attachment.contentType || 'application/octet-stream';
+    const contentType = storedContentType(attachment.contentType);
     const name = `${messageId}_${i}.${ext}`;
     const tempFilePath = path.join(uploadDir, name);
     fs.writeFileSync(tempFilePath, Buffer.from(attachment.buffer));
@@ -311,4 +325,4 @@ const setupChatHandlers = (io) => {
   });
 };
 
-module.exports = { setupChatHandlers };
+module.exports = { setupChatHandlers, storedContentType };

@@ -52,7 +52,9 @@ router.post('/upload-avatar', authMiddleware, upload.single('avatar'), async (re
     console.log(`Uploading avatar for user ${userId} with key ${keyName}`);
     // Upload to R2 (uploadFilesToR2 will unlink local file)
     const avatarUrl = await uploadFilesToR2(file.path, keyName, file.mimetype);
-    const databaseUrl = avatarUrl;
+    // Append version query param so browser & R2 CDN caches serve the new image immediately
+    const separator = avatarUrl.includes('?') ? '&' : '?';
+    const databaseUrl = `${avatarUrl}${separator}v=${Date.now()}`;
     await pool.query(`UPDATE users SET avatar_url = $1 WHERE id = $2`, [databaseUrl, userId]);
 
     res.json({ message: 'Avatar uploaded successfully', url: databaseUrl });

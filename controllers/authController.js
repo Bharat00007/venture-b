@@ -35,6 +35,7 @@ const { buildNdaValidityMetadata } = require('../utilities/ndaValidityUtils');
 const { validateFullName } = require('../utilities/fullNameUtils');
 const { validatePhoneNumber } = require('../utilities/phoneValidation');
 const { CURRENT_NDA_VERSION, getCanonicalNdaDocument } = require('../utilities/ndaContent');
+const { SELF_SELECTABLE_ROLES, isSelfSelectableRole } = require('../utilities/userRoles');
 
 function escapeHtml(str) {
   if (typeof str !== 'string') return '';
@@ -110,6 +111,15 @@ exports.register = async (req, res) => {
       success: false,
       message: `Missing required registration data: ${missingFields.join(', ')}`,
       error: { code: 'INVALID_INPUT' },
+      data: {},
+    });
+  }
+
+  if (!isSelfSelectableRole(role)) {
+    return res.status(400).json({
+      success: false,
+      message: `Role must be one of: ${SELF_SELECTABLE_ROLES.join(', ')}.`,
+      error: { code: 'INVALID_ROLE' },
       data: {},
     });
   }
@@ -903,6 +913,8 @@ exports.resetPassword = async (req, res) => {
     `UPDATE users SET password = $1, password_reset_token = NULL, password_reset_expires = NULL WHERE id = $2`,
     [hashed, user.id]
   );
+  // Whoever knew the old password must not stay signed in
+  await pool.query('UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = $1 AND revoked = FALSE', [user.id]);
   return res.status(200).json({
     success: true,
     message: 'Password reset successful',

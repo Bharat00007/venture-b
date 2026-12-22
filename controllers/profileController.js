@@ -3,6 +3,7 @@ const { revokeUserAccessTokens } = require('../utilities/tokenRevocation');
 const { disconnectUser } = require('../socket/chatEvents');
 const { validateFullName } = require('../utilities/fullNameUtils');
 const bcrypt = require('bcrypt');
+const { SELF_SELECTABLE_ROLES, isSelfSelectableRole } = require('../utilities/userRoles');
 const pool = require('../db');
 
 const ensurePrivacyColumns = async () => {
@@ -107,12 +108,21 @@ exports.updateProfile = async (req, res) => {
     const submittedFullName = fullName !== undefined ? fullName : (full_name !== undefined ? full_name : username);
 
     const currentUserResult = await pool.query(
-      'SELECT id, COALESCE(NULLIF(TRIM(full_name), \'\'), username) AS full_name, username FROM users WHERE id = $1',
+      'SELECT id, COALESCE(NULLIF(TRIM(full_name), \'\'), username) AS full_name, username, role FROM users WHERE id = $1',
       [req.user.userId]
     );
     const currentUser = currentUserResult.rows[0];
     if (!currentUser) {
       return res.status(404).json({ message: 'User not found' });
+    }
+
+    // A role nobody can choose (such as admin) is kept as long as it is not changed
+    const nextRole = role === undefined || role === null || role === '' ? currentUser.role : role;
+    if (nextRole !== currentUser.role && !isSelfSelectableRole(nextRole)) {
+      return res.status(400).json({
+        message: `Role must be one of: ${SELF_SELECTABLE_ROLES.join(', ')}.`,
+        error: { code: 'INVALID_ROLE' },
+      });
     }
 
     let nextFullName = currentUser.full_name || currentUser.username;
@@ -130,7 +140,7 @@ exports.updateProfile = async (req, res) => {
     const result = await pool.query(
       `UPDATE users SET username=$1, full_name=$1, role=$2, company_name=$3, industry=$4, years_experience=$5, bio=$6, location=$7 WHERE id=$8 
        RETURNING id, email, full_name, username, role, company_name, industry, years_experience, bio, location, avatar_url, address, contact_no, is_verified, show_activity, allow_mentions`,
-      [nextFullName, role, companyName, industry, yearsExperience, bio, location, req.user.userId]
+      [nextFullName, nextRole, companyName, industry, yearsExperience, bio, location, req.user.userId]
     );
     if (!result.rows[0]) {
       return res.status(404).json({ message: 'User not found' });
@@ -205,8 +215,14 @@ exports.updatePassword = async (req, res) => {
     }
     const hashed = await bcrypt.hash(newPassword, 10);
     await pool.query('UPDATE users SET password = $1 WHERE id = $2', [hashed, userId]);
+    // Signs out every other device. This one keeps its session.
+    const { rowCount: signedOut } = await pool.query(
+      `UPDATE refresh_tokens SET revoked = TRUE
+       WHERE user_id = $1 AND revoked = FALSE AND token IS DISTINCT FROM $2`,
+      [userId, req.cookies?.refreshToken ?? null]
+    );
 
-    res.json({ message: 'Password updated successfully' });
+    res.json({ message: 'Password updated successfully', otherSessionsSignedOut: signedOut });
   } catch (err) {
     console.error('Error updating password:', err);
     res.status(500).json({ message: 'Failed to update password' });

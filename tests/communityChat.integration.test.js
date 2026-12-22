@@ -1021,6 +1021,96 @@ jest.mock('../utilities/uploadFilesToR2', () => Object.assign((...args) => mockU
     });
   });
 
+  describe('account security', () => {
+    const bcrypt = require('bcrypt');
+    const PASSWORD = 'Old-password-1';
+    const tokensOf = async (user) => (await pool.query(
+      'SELECT token, revoked FROM refresh_tokens WHERE user_id = $1 ORDER BY token', [users[user].id]
+    )).rows.map((r) => `${r.token}:${r.revoked ? 'revoked' : 'valid'}`);
+    const giveSessions = async (user, ...tokens) => {
+      await pool.query('DELETE FROM refresh_tokens WHERE user_id = $1', [users[user].id]);
+      for (const token of tokens) {
+        await pool.query(`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')`, [users[user].id, token]);
+      }
+    };
+    const role = async (user) => (await pool.query('SELECT role FROM users WHERE id = $1', [users[user].id])).rows[0].role;
+
+    beforeEach(async () => {
+      await pool.query(`UPDATE users SET password = $1, role = 'explorer' WHERE id = $2`, [await bcrypt.hash(PASSWORD, 4), users.member2.id]);
+    });
+
+    test('nobody can give themselves the admin role', async () => {
+      const update = (body) => api('put', '/api/profile', 'member2').send({ fullName: 'member2 user', ...body });
+      for (const forbidden of ['admin', 'moderator', 'superuser', 'Admin']) {
+        const res = await update({ role: forbidden });
+        expect([res.status, res.body.error?.code]).toEqual([400, 'INVALID_ROLE']);
+      }
+      expect(await role('member2')).toBe('explorer');
+      expect((await update({ role: 'expert' })).body.role).toBe('expert');
+      expect((await update({ bio: 'no role sent' })).body.role).toBe('expert'); // previously this erased the role
+      // a role given in the database stays while other fields change
+      await pool.query(`UPDATE users SET role = 'admin' WHERE id = $1`, [users.member2.id]);
+      expect((await update({ role: 'admin', bio: 'still admin' })).status).toBe(200);
+      expect(await role('member2')).toBe('admin');
+
+      const registration = await request(server).post('/api/auth/register').send({
+        email: 'new-admin@test.local', fullName: 'New Admin', password: 'Str0ng-password!', role: 'admin',
+        address: '1 Road', contactNo: '+919876543210', ndaSignedName: 'New Admin', ndaSignatureImage: 'data:image/png;base64,AAAA',
+      });
+      expect([registration.status, registration.body.error.code]).toEqual([400, 'INVALID_ROLE']);
+      expect((await pool.query(`SELECT 1 FROM users WHERE email = 'new-admin@test.local'`)).rowCount).toBe(0);
+    });
+
+    test('changing the password signs out every other device, but not this one', async () => {
+      await giveSessions('member2', 'this-device', 'laptop', 'phone');
+      const res = await api('put', '/api/profile/password', 'member2').set('Cookie', 'refreshToken=this-device')
+        .send({ currentPassword: PASSWORD, newPassword: 'New-password-2' });
+      expect([res.status, res.body.otherSessionsSignedOut]).toEqual([200, 2]);
+      expect(await tokensOf('member2')).toEqual(['laptop:revoked', 'phone:revoked', 'this-device:valid']);
+      const wrong = await api('put', '/api/profile/password', 'member2').send({ currentPassword: 'wrong', newPassword: 'Another-password-3' });
+      expect(wrong.status).toBe(400);
+      expect(await tokensOf('member2')).toEqual(['laptop:revoked', 'phone:revoked', 'this-device:valid']);
+    });
+
+    test('resetting the password signs out everywhere', async () => {
+      await giveSessions('member2', 'laptop', 'phone');
+      await giveSessions('member', 'someone-else');
+      await pool.query(`UPDATE users SET password_reset_token = 'reset-me', password_reset_expires = NOW() + INTERVAL '1 hour' WHERE id = $1`, [users.member2.id]);
+      const res = await request(server).post('/api/auth/reset-password').send({ token: 'reset-me', newPassword: 'New-password-2' });
+      expect(res.status).toBe(200);
+      expect(await tokensOf('member2')).toEqual(['laptop:revoked', 'phone:revoked']);
+      expect(await tokensOf('member')).toEqual(['someone-else:valid']);
+    });
+
+    test('community images must be small images', async () => {
+      const create = (file, name, type) => api('post', '/api/communities', 'member2')
+        .field('name', `Upload ${Math.random()}`).field('description', 'd').field('tagline', 't').field('tags', '["x"]')
+        .attach('logo', file, { filename: name, contentType: type });
+      const big = await create(Buffer.alloc(5 * 1024 * 1024 + 1), 'big.png', 'image/png');
+      expect([big.status, big.body.error]).toEqual([413, 'The file is too large (at most 5 MB).']);
+      const page = await create(Buffer.from('<script>alert(1)</script>'), 'x.html', 'text/html');
+      expect([page.status, page.body.error]).toEqual([400, 'Only JPEG, PNG and WEBP images are allowed.']);
+      expect((await create(Buffer.from('png'), 'ok.png', 'image/png')).status).toBe(201);
+    });
+
+    test('chat files that browsers could run are stored as plain downloads', async () => {
+      const { storedContentType } = require('../socket/chatHandler');
+      expect(['image/png', 'IMAGE/JPEG', 'audio/webm;codecs=opus', 'application/pdf'].map(storedContentType))
+        .toEqual(['image/png', 'image/jpeg', 'audio/webm', 'application/pdf']);
+      for (const risky of ['text/html', 'image/svg+xml', 'application/xhtml+xml', 'text/javascript', '', undefined]) {
+        expect(storedContentType(risky)).toBe('application/octet-stream');
+      }
+      const socket = await connect('member');
+      mockUpload.mockClear();
+      const res = await emit(socket, 'sendMediaFiles', {
+        communityId: community.id, chatroomId: rooms.general.id,
+        message: { content: 'look', attachments: [{ buffer: Buffer.from('<h1>x</h1>'), ext: 'html', contentType: 'text/html' }] },
+      });
+      expect(res.message.attachments[0].contentType).toBe('application/octet-stream');
+      expect(mockUpload.mock.calls[0][2]).toBe('application/octet-stream');
+    });
+  });
+
   describe('likes and bookmarks', () => {
     let post;
     const like = (user, body) => api('post', `/api/posts/like/${post}`, user).send(body);

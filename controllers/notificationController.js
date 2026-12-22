@@ -23,6 +23,8 @@ exports.getNotifications = async (req, res) => {
       text: n.text,
       post_id: n.post_id,
       link: n.link,
+      reference_id: n.reference_id || null,
+      metadata: n.metadata || null,
       read: n.read,
       timestamp: n.timestamp,
       recipient: {
