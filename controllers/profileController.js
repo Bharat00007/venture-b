@@ -1,6 +1,7 @@
 const { validatePassword } = require('../utilities/passwordPolicy');
 const { revokeUserAccessTokens } = require('../utilities/tokenRevocation');
 const { disconnectUser } = require('../socket/chatEvents');
+const { endUserSessions } = require('../utilities/endUserSessions');
 const { validateFullName } = require('../utilities/fullNameUtils');
 const bcrypt = require('bcrypt');
 const { SELF_SELECTABLE_ROLES, isSelfSelectableRole } = require('../utilities/userRoles');
@@ -222,6 +223,7 @@ exports.updatePassword = async (req, res) => {
        WHERE user_id = $1 AND revoked = FALSE AND token IS DISTINCT FROM $2`,
       [userId, req.cookies?.refreshToken ?? null]
     );
+    await endUserSessions(userId);
 
     res.json({ message: 'Password updated successfully', otherSessionsSignedOut: signedOut });
   } catch (err) {

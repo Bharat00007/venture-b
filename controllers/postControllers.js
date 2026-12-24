@@ -337,7 +337,7 @@ exports.getCommentedPosts = async (req, res) => {
       SELECT DISTINCT 
         posts.*, 
         users.username AS author_name, 
-${VIEWER_STATE}
+        users.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM comments
       JOIN posts ON comments.post_id = posts.id
       LEFT JOIN users ON posts.author_id = users.id
@@ -357,7 +357,8 @@ exports.getLikedPosts = async (req, res) => {
     const posts = await pool.query(`
       SELECT 
         posts.*, 
-        users.username AS author_name,${VIEWER_STATE}
+        users.username AS author_name,
+        users.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM post_likes
       JOIN posts ON post_likes.post_id = posts.id
       LEFT JOIN users ON posts.author_id = users.id
@@ -467,7 +468,7 @@ exports.getUserPostViews = async (req, res) => {
         posts.*, 
         pv.timestamp AS viewed_at,
         u.id AS author_id,
-        u.username AS author_name,
+        COALESCE(NULLIF(TRIM(u.full_name), ''), u.username) AS author_name,
         u.avatar_url AS author_avatar,${VIEWER_STATE}
       FROM post_views pv
       JOIN posts ON pv.post_id = posts.id

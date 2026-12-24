@@ -7,7 +7,9 @@ exports.getNotifications = async (req, res) => {
       `SELECT n.*, 
               recipient.username AS recipient_name, 
               recipient.avatar_url AS recipient_avatar,
+              COALESCE(NULLIF(TRIM(recipient.full_name), ''), recipient.username) AS recipient_display_name,
               actor.username AS actor_name,
+              COALESCE(NULLIF(TRIM(actor.full_name), ''), actor.username) AS actor_display_name,
               actor.avatar_url AS actor_avatar,
               actor.id AS actor_id,
               CASE WHEN invitation.status = 'pending' AND invitation.expires_at <= NOW() THEN 'expired'
@@ -36,11 +38,13 @@ exports.getNotifications = async (req, res) => {
       timestamp: n.timestamp,
       recipient: {
         name: n.recipient_name || "Someone",
+        displayName: n.recipient_display_name || null,
         avatar: n.recipient_avatar || null
       },
       actor: {
         id: n.actor_id,
         name: n.actor_name || "Someone",
+        displayName: n.actor_display_name || null,
         avatar: n.actor_avatar || null
       }
     }));

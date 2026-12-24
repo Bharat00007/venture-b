@@ -1,18 +1,18 @@
 const { redisClient } = require('../redis/redisClient');
 
-// In-memory store mapping userId -> deletion timestamp (ms)
+// In-memory store mapping userId -> deletion or password change timestamp (ms)
 // Covers single-instance and test environments immediately; Redis is used when connected for multi-instance sync.
 const deletedUserMap = new Map();
 const REVOCATION_TTL_SECONDS = 24 * 60 * 60; // 24 hours (exceeds access token lifetime)
 
 /**
- * Marks a deleted user's active access tokens as revoked.
+ * Marks a user's active access tokens as revoked, for a deleted account or a new password.
  * @param {number|string} userId
+ * @param {number} [deletedAtMs]
  */
-async function revokeUserAccessTokens(userId) {
+async function revokeUserAccessTokens(userId, deletedAtMs = Date.now()) {
   if (!userId) return;
   const key = String(userId);
-  const deletedAtMs = Date.now();
   deletedUserMap.set(key, deletedAtMs);
 
   try {
@@ -28,7 +28,7 @@ async function revokeUserAccessTokens(userId) {
 }
 
 /**
- * Checks whether a decoded JWT belongs to an account whose tokens were revoked upon deletion.
+ * Checks whether a decoded JWT belongs to an account whose tokens were revoked.
  * @param {object} decodedJwt - Decoded JWT payload containing userId and iat
  * @returns {Promise<boolean>}
  */
@@ -39,18 +39,17 @@ async function isUserTokenRevoked(decodedJwt) {
 
   let deletedAtMs = deletedUserMap.get(key) || null;
 
-  if (!deletedAtMs) {
-    try {
-      if (redisClient && redisClient.isOpen) {
-        const val = await redisClient.get(`revoked:user:${key}`);
-        if (val) {
-          deletedAtMs = Number(val);
-          deletedUserMap.set(key, deletedAtMs);
-        }
+  // Also when something is known here: another instance may have revoked them again since
+  try {
+    if (redisClient && redisClient.isOpen) {
+      const val = Number(await redisClient.get(`revoked:user:${key}`));
+      if (val > (deletedAtMs || 0)) {
+        deletedAtMs = val;
+        deletedUserMap.set(key, val);
       }
-    } catch {
-      // Ignore Redis lookup errors during auth fallback
     }
+  } catch {
+    // Ignore Redis lookup errors during auth fallback
   }
 
   if (!deletedAtMs) return false;

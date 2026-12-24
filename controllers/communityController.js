@@ -150,11 +150,6 @@ async function isCommunityOwner(communityId, userId) {
 exports.createCommunity = async (req, res) => {
   console.log('🟢 createCommunity controller triggered');
   try {
-    console.log('--- [Create Community] ---');
-    console.log('Authenticated user:', req.user);
-    console.log('Raw request body:', req.body);
-    console.log('Raw uploaded files:', req.files);
-
     const { name, description, tagline, tags, privacy: rawPrivacy } = req.body;
     const created_by = req.user.userId;
     let parsedTags;
@@ -187,7 +182,6 @@ exports.createCommunity = async (req, res) => {
       RETURNING *
     `;
     const insertValues = [name, description, tagline, created_by, parsedTags, defaultChatrooms, slug, privacy];
-    console.log('Executing initial DB insert with values:', insertValues);
     // The creator's membership is part of creating the community, so neither can exist without the other
     const communityId = await inTransaction(async (client) => {
       const { rows: [{ id }] } = await client.query(insertQuery, insertValues);
@@ -242,8 +236,7 @@ exports.createCommunity = async (req, res) => {
         RETURNING *
       `;
       const updateValues = [banner_url, logo_url, communityId];
-      const updateResult = await pool.query(updateQuery, updateValues);
-      console.log('Community updated with media URLs:', updateResult.rows[0]);
+      await pool.query(updateQuery, updateValues);
     }
 
 
@@ -513,7 +506,6 @@ exports.deleteCommunity = async (req, res) => {
     const community = await communityModel.getCommunityById(req.params.id, req.user.userId);
     if (!community) return res.status(404).json(NOT_FOUND);
     const communityId = community.id;
-    console.log('Fetched community for deletion:', community);
     if (!community) return res.status(404).json(NOT_FOUND);
     // Deleting a community also deletes its chat history, so only its creator or an admin may do it.
     if (community.created_by !== req.user.userId && community.current_user_role !== 'admin') {
@@ -535,7 +527,7 @@ exports.deleteCommunity = async (req, res) => {
     chatroomCleanup.runInBackground(); // the archives of its deleted rooms go too
   } catch (err) {
     console.error('❌ Delete Community Error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'Failed to delete the community.' });
   }
 };
 
@@ -545,13 +537,6 @@ exports.getCommunityMembers = async (req, res) => {
     if (!comm) return res.status(404).json(NOT_FOUND);
     const communityId = comm.id;
 
-    if ((comm.privacy || 'public') === 'private') {
-      const perm = await communityAccessModel.getUserCommunityRole(communityId, req.user.userId);
-      if (!perm.isMember) {
-        return res.status(403).json({ error: 'You must be a member of this private community to view its members.', code: 'MEMBERS_ONLY' });
-      }
-    }
-
     const result = await pool.query(
       `SELECT u.id, u.username AS name, u.avatar_url AS avatar, 'offline' AS status, cm.role, cm.joined_at
        FROM community_members cm
@@ -559,6 +544,15 @@ exports.getCommunityMembers = async (req, res) => {
        WHERE cm.community_id = $1`,
       [communityId]
     );
+
+    // The list itself tells whether the user is a member, which saves asking for it separately
+    if ((comm.privacy || 'public') === 'private') {
+      const userId = Number(req.user.userId);
+      const isMember = Number(comm.created_by) === userId || result.rows.some(row => Number(row.id) === userId);
+      if (!isMember) {
+        return res.status(403).json({ error: 'You must be a member of this private community to view its members.', code: 'MEMBERS_ONLY' });
+      }
+    }
     const members = result.rows.map(row => ({
       id: row.id,
       name: row.name,
@@ -697,7 +691,7 @@ exports.createReport = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
   if (!comm) return res.status(404).json(NOT_FOUND);
   const communityId = comm.id;
-  const { reportedType, reportedId, reason, gotReported } = req.body;
+  const { reportedType, reportedId, reason } = req.body;
   const userId = req.user.userId;
   if (!['message', 'member'].includes(reportedType)) return res.status(400).json({ error: 'Invalid type' });
 
@@ -709,6 +703,15 @@ exports.createReport = async (req, res) => {
   const role = roleRes.rows[0]?.role;
   if (!role || role === 'admin') return res.status(403).json({ error: 'Admins cannot report' });
 
+  // Who is reported decides who gets the moderation emails, so it is looked up here and never taken from the request
+  const target = await pool.query(
+    reportedType === 'message'
+      ? 'SELECT sender_id AS user_id FROM community_messages WHERE community_id = $1 AND id = $2'
+      : 'SELECT user_id FROM community_members WHERE community_id = $1 AND user_id::text = $2',
+    [communityId, String(reportedId)]
+  );
+  if (!target.rows.length) return res.status(404).json({ error: 'The reported message or member was not found' });
+
   // Prevent duplicate report by same user
   const exists = await pool.query(
     `SELECT * FROM community_reports WHERE community_id=$1 AND reported_type=$2 AND reported_id=$3 AND reported_by=$4 AND status='open'`,
@@ -718,7 +721,7 @@ exports.createReport = async (req, res) => {
 
   const result = await pool.query(
     `INSERT INTO community_reports (community_id, reported_type, reported_id, reported_by, reason, reported_user_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-    [communityId, reportedType, reportedId, userId, reason || '', gotReported]
+    [communityId, reportedType, reportedId, userId, reason || '', target.rows[0].user_id]
   );
   res.json(result.rows[0]);
 };
@@ -743,6 +746,25 @@ exports.getReports = async (req, res) => {
   res.json(result.rows);
 };
 
+/** Closes a report that is still open. Returns nothing when it is not, so that each report sends one email at most. */
+const closeReport = async (communityId, reportId, status, userId) => (await pool.query(
+  `UPDATE community_reports SET status = $1, resolved_by = $2, resolved_at = NOW()
+   WHERE id = $3 AND community_id = $4 AND status = 'open'
+   RETURNING reported_user_id`,
+  [status, userId, reportId, communityId]
+)).rows[0];
+
+/** The report is closed by now, so a mail server that fails must not turn the answer into an error. */
+const emailReportedUser = async (reportedUserId, send) => {
+  if (!reportedUserId) return;
+  try {
+    const { rows } = await pool.query('SELECT email FROM users WHERE id = $1', [reportedUserId]);
+    if (rows[0]?.email) await send(rows[0].email);
+  } catch (err) {
+    console.error('Failed to email the reported user:', err);
+  }
+};
+
 // Resolve a report (admin/moderator only)
 exports.resolveReport = async (req, res) => {
   const comm = await resolveCommunity(req.params.id);
@@ -757,28 +779,16 @@ exports.resolveReport = async (req, res) => {
   const role = roleRes.rows[0]?.role;
   if (!role || (role !== 'admin' && role !== 'moderator')) return res.status(403).json({ error: 'Forbidden' });
 
-  // Get the reported user's id and email directly from community_reports
-  const reportRes = await pool.query(
-    `SELECT reported_user_id FROM community_reports WHERE id=$1 AND community_id=$2`,
-    [reportId, communityId]
-  );
-  const reportedUserId = reportRes.rows[0]?.reported_user_id;
-  if (reportedUserId) {
-    const userRes = await pool.query(`SELECT email FROM users WHERE id=$1`, [reportedUserId]);
-    const email = userRes.rows[0]?.email;
-    const { buildFrontendUrl } = require('../utilities/envConfig');
-    const linkToReportedUserProfile = buildFrontendUrl(`/profile/${reportedUserId}`);
-    const linkToCommunityDetails = buildFrontendUrl(`/community/${communityId}`);
-    if (email) {
-      const { sendReportWarningEmail } = require('../utilities/emailUtils');
-      await sendReportWarningEmail(email, linkToReportedUserProfile, linkToCommunityDetails);
-    }
-  }
+  const report = await closeReport(communityId, reportId, 'resolved', userId);
+  if (!report) return res.status(409).json({ error: 'This report is no longer open' });
 
-  await pool.query(
-    `UPDATE community_reports SET status='resolved', resolved_by=$1, resolved_at=NOW() WHERE id=$2 AND community_id=$3`,
-    [userId, reportId, communityId]
-  );
+  const { buildFrontendUrl } = require('../utilities/envConfig');
+  const { sendReportWarningEmail } = require('../utilities/emailUtils');
+  await emailReportedUser(report.reported_user_id, (email) => sendReportWarningEmail(
+    email,
+    buildFrontendUrl(`/profile/${report.reported_user_id}`),
+    buildFrontendUrl(`/community/${communityId}`)
+  ));
   res.json({ success: true });
 };
 
@@ -790,12 +800,10 @@ exports.revokeReport = async (req, res) => {
   const { reportId } = req.params;
   const userId = req.user.userId;
 
-  // Get the reported user's id and email directly from community_reports
   const reportRes = await pool.query(
-    `SELECT reported_user_id, reported_by FROM community_reports WHERE id=$1 AND community_id=$2`,
+    `SELECT reported_by FROM community_reports WHERE id=$1 AND community_id=$2`,
     [reportId, communityId]
   );
-  const reportedUserId = reportRes.rows[0]?.reported_user_id;
   const reportCreatorId = reportRes.rows[0]?.reported_by;
 
   // Check if user is admin in this community
@@ -807,22 +815,14 @@ exports.revokeReport = async (req, res) => {
 
   // Only allow if user is admin or the report creator
   if (role === 'admin' || userId === reportCreatorId) {
-    // Send mail if possible
-    if (reportedUserId) {
-      const userRes = await pool.query(`SELECT email FROM users WHERE id=$1`, [reportedUserId]);
-      const email = userRes.rows[0]?.email;
-      const { buildFrontendUrl } = require('../utilities/envConfig');
-      const linkToCommunityDetails = buildFrontendUrl(`/community/${communityId}`);
-      if (email) {
-        const { sendReportApologyEmail } = require('../utilities/emailUtils');
-        await sendReportApologyEmail(email, linkToCommunityDetails);
-      }
-    }
-    // Update the report status
-    await pool.query(
-      `UPDATE community_reports SET status='revoked', resolved_by=$1, resolved_at=NOW() WHERE id=$2 AND community_id=$3`,
-      [userId, reportId, communityId]
-    );
+    const report = await closeReport(communityId, reportId, 'revoked', userId);
+    if (!report) return res.status(409).json({ error: 'This report is no longer open' });
+
+    const { buildFrontendUrl } = require('../utilities/envConfig');
+    const { sendReportApologyEmail } = require('../utilities/emailUtils');
+    await emailReportedUser(report.reported_user_id, (email) => (
+      sendReportApologyEmail(email, buildFrontendUrl(`/community/${communityId}`))
+    ));
     return res.json({ success: true });
   } else {
     return res.status(403).json({ error: 'Forbidden' });
@@ -873,7 +873,6 @@ exports.getUserSettings = async (req, res) => {
       [communityId, userId]
     );
 
-    console.log('Fetched settings:', result.rows[0]);
     if (!result.rows.length) {
       console.log('No settings found for communityId:', communityId, 'userId:', userId);
       return res.json({

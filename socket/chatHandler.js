@@ -108,6 +108,9 @@ const DISPLAYABLE_TYPES = new Set([
   'application/pdf',
 ]);
 
+// Every file is an upload of its own. Socket.IO allows 10 real files too, but does not count ones sent as text.
+const MAX_ATTACHMENTS = 10;
+
 const storedContentType = (requested) => {
   const type = String(requested || '').split(';')[0].trim().toLowerCase();
   return DISPLAYABLE_TYPES.has(type) ? type : 'application/octet-stream';
@@ -234,6 +237,9 @@ const setupChatHandlers = (io) => {
       const { community, room } = access;
       if (!Array.isArray(message?.attachments) || !message.attachments.length) {
         throw new ChatError(400, 'NO_ATTACHMENTS', 'No files were attached.');
+      }
+      if (message.attachments.length > MAX_ATTACHMENTS) {
+        throw new ChatError(400, 'TOO_MANY_ATTACHMENTS', `You can send up to ${MAX_ATTACHMENTS} files at once.`);
       }
       const id = randomUUID();
       const result = await chatrooms.createMessage({

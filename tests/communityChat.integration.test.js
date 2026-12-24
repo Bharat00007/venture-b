@@ -1033,6 +1033,8 @@ jest.mock('../utilities/uploadFilesToR2', () => Object.assign((...args) => mockU
         await pool.query(`INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')`, [users[user].id, token]);
       }
     };
+    // A new password ends the access tokens from before it. The app then gets a new one by itself.
+    const renewToken = (user) => { users[user].token = jwt.sign({ userId: users[user].id, role: 'entrepreneur' }, process.env.JWT_SECRET, { expiresIn: '1h' }); };
     const role = async (user) => (await pool.query('SELECT role FROM users WHERE id = $1', [users[user].id])).rows[0].role;
 
     beforeEach(async () => {
@@ -1068,6 +1070,7 @@ jest.mock('../utilities/uploadFilesToR2', () => Object.assign((...args) => mockU
         .send({ currentPassword: PASSWORD, newPassword: 'New-password-2' });
       expect([res.status, res.body.otherSessionsSignedOut]).toEqual([200, 2]);
       expect(await tokensOf('member2')).toEqual(['laptop:revoked', 'phone:revoked', 'this-device:valid']);
+      renewToken('member2');
       const wrong = await api('put', '/api/profile/password', 'member2').send({ currentPassword: 'wrong', newPassword: 'Another-password-3' });
       expect(wrong.status).toBe(400);
       expect(await tokensOf('member2')).toEqual(['laptop:revoked', 'phone:revoked', 'this-device:valid']);
@@ -1078,6 +1081,7 @@ jest.mock('../utilities/uploadFilesToR2', () => Object.assign((...args) => mockU
       await giveSessions('member', 'someone-else');
       await pool.query(`UPDATE users SET password_reset_token = 'reset-me', password_reset_expires = NOW() + INTERVAL '1 hour' WHERE id = $1`, [users.member2.id]);
       const res = await request(server).post('/api/auth/reset-password').send({ token: 'reset-me', newPassword: 'New-password-2' });
+      renewToken('member2');
       expect(res.status).toBe(200);
       expect(await tokensOf('member2')).toEqual(['laptop:revoked', 'phone:revoked']);
       expect(await tokensOf('member')).toEqual(['someone-else:valid']);

@@ -117,10 +117,91 @@ describe('Pool limits', () => {
     await expect(pool.query('SELECT 1')).resolves.toBeDefined();
   });
 
-  test('says nothing while everything is fine', async () => {
-    await pool.query('SELECT 1');
+  test('says nothing while everything is fine, also when many requests arrive at once', async () => {
+    createPool({ connectionTimeoutMillis: 5000 });
+    await Promise.all(Array.from({ length: 20 }, () => pool.query('SELECT 1')));
     pool.monitor.logTrouble();
     expect(console.warn).not.toHaveBeenCalled();
+  });
+});
+
+describe('Warnings', () => {
+  const warnings = () => console.warn.mock.calls.flat().join('\n');
+
+  test('about connections that are all in use for long', async () => {
+    const held = [await pool.connect(), await pool.connect()];
+    for (let i = 0; i < 3; i++) pool.monitor.sample();
+    pool.monitor.logTrouble();
+    expect(warnings()).toMatch(/all connections were in use most of the time.*2\/2 in use/);
+    held.forEach((client) => client.release());
+    console.warn.mockClear();
+    for (let i = 0; i < 3; i++) pool.monitor.sample();
+    pool.monitor.logTrouble();
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  test('about connections that are opened again and again', async () => {
+    for (let i = 0; i < 10; i++) (await pool.connect()).release(new Error('close it'));
+    pool.monitor.logTrouble();
+    expect(warnings()).toContain('10 connections opened');
+  });
+
+  test('about a database that is not available', async () => {
+    answers.connect = Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+    await expect(pool.query('SELECT 1')).rejects.toThrow('refused');
+    pool.monitor.logTrouble();
+    expect(warnings()).toContain('1 connection errors');
+  });
+});
+
+// Every login needs a server connection of its own on YugabyteDB
+describe('Logins at the same time', () => {
+  const { LoginLimit } = require('../utilities/limitLogins');
+  let limit;
+  const createLimited = (options) => {
+    limit = new LoginLimit(2);
+    createPool({ max: 5, connectionTimeoutMillis: 5000, ...options, Client: limit.clientClass(FakeClient) });
+    limit.attach(pool);
+  };
+
+  test('are at most two, and the pool still grows to its maximum when needed', async () => {
+    createLimited();
+    const clients = await Promise.all(Array.from({ length: 5 }, () => pool.connect()));
+    expect(limit.peakOpening).toBe(2);
+    expect(pool.monitor.getStats()).toMatchObject({ total: 5, checkedOut: 5, waiting: 0 });
+    clients.forEach((client) => client.release());
+  });
+
+  test('do not hold up requests that a free connection can serve', async () => {
+    createLimited();
+    await Promise.all(Array.from({ length: 50 }, () => pool.query('SELECT 1')));
+    expect(limit.peakOpening).toBeLessThanOrEqual(2);
+    expect(pool.monitor.getStats()).toMatchObject({ checkedOut: 0, waiting: 0, acquireTimeouts: 0 });
+  });
+
+  test('that fail make room for the next ones', async () => {
+    createLimited();
+    answers.connect = new Error('refused');
+    const results = await Promise.allSettled(Array.from({ length: 7 }, () => pool.connect()));
+    expect(results.every(({ status }) => status === 'rejected')).toBe(true);
+    expect(limit.opening).toBe(0);
+    delete answers.connect;
+    await expect(pool.query('SELECT 1')).resolves.toBeDefined();
+  });
+
+  test('waiting for one ends after the timeout', async () => {
+    createLimited({ connectionTimeoutMillis: 60 });
+    const held = await Promise.all(Array.from({ length: 5 }, () => pool.connect()));
+    await expect(pool.connect()).rejects.toThrow(/timeout/);
+    held.forEach((client) => client.release());
+  });
+
+  test('closing the pool while connections open leaves none behind', async () => {
+    createLimited();
+    const queries = Array.from({ length: 5 }, () => pool.query('SELECT 1').catch(() => {}));
+    await queries[0];
+    await pool.end();
+    expect(opened.every((client) => client.ended)).toBe(true);
   });
 });
 
@@ -158,6 +239,27 @@ describe('Pool settings', () => {
   test('are conservative by default and can be changed', () => {
     expect(load({ DB_POOL_MAX: '' })).toMatchObject({ max: 5, min: 0, connectionTimeoutMillis: 10000 });
     expect(load({ DB_POOL_MAX: '3' }).max).toBe(3);
+  });
+
+  test('a developer\'s computer takes less of a remote database', () => {
+    const remote = { DATABASE_URL: 'postgresql://user@db.example.com:5433/none', DB_POOL_MAX: '' };
+    expect(load({ ...remote, NODE_ENV: 'development' }).max).toBe(2);
+    expect(load({ ...remote, NODE_ENV: 'production' }).max).toBe(5);
+  });
+
+  test('tests never use a remote database from .env', () => {
+    const before = { ...process.env };
+    try {
+      delete process.env.TEST_DATABASE_URL;
+      delete process.env.TEST_REDIS_URL;
+      process.env.DATABASE_URL = 'postgresql://user@db.example.com:5433/live';
+      process.env.REDIS_URL = 'rediss://cache.example.com:6379';
+      jest.isolateModules(() => { require('./helpers/limitPool'); });
+      expect(new URL(process.env.DATABASE_URL).hostname).toBe('127.0.0.1');
+      expect(new URL(process.env.REDIS_URL).hostname).toBe('127.0.0.1');
+    } finally {
+      process.env = before;
+    }
   });
 
   test.each(['0', '-1', 'abc', '1000', '2.5'])('DB_POOL_MAX=%s is refused', (value) => {

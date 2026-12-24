@@ -234,6 +234,7 @@ module.exports = {
   getSanitizedEnvSummary,
   getPrimaryFrontendUrl,
   buildFrontendUrl,
+  isLocalHostname,
   REQUIRED_CORE_VARS,
   REQUIRED_PROD_VARS,
   OPTIONAL_VARS,

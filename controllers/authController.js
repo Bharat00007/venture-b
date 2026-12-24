@@ -30,6 +30,7 @@ function getRefreshCookieOptions(maxAgeMs) {
   }
   return base;
 }
+const { endUserSessions } = require('../utilities/endUserSessions');
 const { sendVerificationEmail, sendWelcomeEmail, sendPasswordResetEmail } = require('../utilities/emailUtils');
 const { createSignedNdaPdf, verifyNdaPdfIntegrity } = require('../utilities/ndaGenerator');
 const { extractClientIp } = require('../utilities/ipUtils');
@@ -78,6 +79,8 @@ exports.getCurrentNda = async (req, res) => {
   });
 };
 
+const EMAIL_PATTERN = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+
 exports.register = async (req, res) => {
   const {
     email,
@@ -113,6 +116,16 @@ exports.register = async (req, res) => {
       success: false,
       message: `Missing required registration data: ${missingFields.join(', ')}`,
       error: { code: 'INVALID_INPUT' },
+      data: {},
+    });
+  }
+
+  // One plain address. Mail software reads a comma as a list, which would send our emails to several people.
+  if (typeof email !== 'string' || !EMAIL_PATTERN.test(email)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Please provide a valid email address',
+      error: { code: 'INVALID_EMAIL' },
       data: {},
     });
   }
@@ -595,7 +608,7 @@ exports.login = async (req, res) => {
     }
 
     const normalizedEmail = email.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    if (!EMAIL_PATTERN.test(normalizedEmail)) {
       return res.status(400).json({
         success: false,
         message: 'Please provide a valid email address',
@@ -611,7 +624,7 @@ exports.login = async (req, res) => {
 
     const user = result.rows[0];
     if (!user) {
-      console.warn(`[Auth] Failed sign-in attempt: account not found for email=${String(email).trim().toLowerCase()}`);
+      console.warn('[Auth] Failed sign-in attempt: account not found');
       return res.status(404).json({
         success: false,
         message: 'No account exists with this email address. Please check your email or create an account.',
@@ -824,11 +837,13 @@ exports.sendPasswordReset = async (req, res) => {
 
   const result = await pool.query(`SELECT * FROM users WHERE email = $1`, [email]);
   const user = result.rows[0];
-  if (!user) return res.status(200).json({
+  // The same answer in both cases, so that it does not tell who has an account
+  const answer = {
     success: true,
     message: 'If an account with that email exists, a password reset link has been sent.',
     data: {},
-  });
+  };
+  if (!user) return res.status(200).json(answer);
 
   const resetToken = generatePasswordResetToken();
   await pool.query(
@@ -836,11 +851,7 @@ exports.sendPasswordReset = async (req, res) => {
     [resetToken, user.id]
   );
   await sendPasswordResetEmail(email, resetToken);
-  return res.status(200).json({
-    success: true,
-    message: 'Password reset email sent',
-    data: {},
-  });
+  return res.status(200).json(answer);
 };
 
 exports.resetPassword = async (req, res) => {
@@ -875,6 +886,7 @@ exports.resetPassword = async (req, res) => {
   );
   // Whoever knew the old password must not stay signed in
   await pool.query('UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = $1 AND revoked = FALSE', [user.id]);
+  await endUserSessions(user.id);
   return res.status(200).json({
     success: true,
     message: 'Password reset successful',
