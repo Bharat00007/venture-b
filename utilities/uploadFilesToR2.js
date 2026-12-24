@@ -28,7 +28,11 @@ function getR2PublicUrl(keyName) {
   return `${base}/${cleanKey}`;
 }
 
-async function uploadFilesToR2(localFilePath, keyName, contentType = "image/png") {
+/**
+ * `cacheControl` tells browsers how long they may keep the file. Leave it out unless every new
+ * version of the file gets a URL of its own.
+ */
+async function uploadFilesToR2(localFilePath, keyName, contentType = "image/png", cacheControl = undefined) {
   console.log("Trying to read file from:", localFilePath);
   try {
     const fileContent = fs.readFileSync(localFilePath);
@@ -40,6 +44,7 @@ async function uploadFilesToR2(localFilePath, keyName, contentType = "image/png"
       Key: keyName,
       Body: fileContent,
       ContentType: contentType,
+      ...(cacheControl && { CacheControl: cacheControl }),
     };
 
     await r2.upload(params).promise();
