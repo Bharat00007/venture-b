@@ -367,7 +367,7 @@ function generateLegacyV1NdaHtml(data, meta) {
   <h1>NON- DISCLOUSURE AGREEMENT FOR USERS</h1>
 
   <div class="party-block">
-    <p><strong>VentureFlock</strong>, a company established under the laws of India, having its principal office at [Insert Address], represented by its authorized representative, hereinafter referred to as the <strong>“Receiving Party”</strong> or <strong>“VentureFlock”</strong>, (which expression shall, unless repugnant to the context or meaning thereof, include its successors and assigns),</p>
+    <p><strong>VentureFlock</strong>, a company established under the laws of India, having its principal office at Nagpur, Maharashtra - 440017, represented by its authorized representative, hereinafter referred to as the <strong>“Receiving Party”</strong> or <strong>“VentureFlock”</strong>, (which expression shall, unless repugnant to the context or meaning thereof, include its successors and assigns),</p>
     <p><strong>AND</strong></p>
     <p>2. <strong>${escapeHtml(meta.signerName)}</strong>, residing at ${escapeHtml(meta.address || 'N/A')}, hereinafter referred to as the <strong>“Disclosing Party”</strong> or <strong>“User”</strong>, (which expression shall, unless repugnant to the context or meaning thereof, include his/her heirs, successors, and assigns).</p>
     <p class="parties-joint">VentureFlock and the User are hereinafter collectively referred to as the <strong>“Parties”</strong> and individually as a <strong>“Party.”</strong></p>
