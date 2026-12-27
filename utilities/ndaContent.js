@@ -13,7 +13,7 @@ const CANONICAL_NDA_V2 = {
     {
       segments: [
         {
-          text: 'a company established under the laws of India, having its principal office at [Insert Address], represented by its authorized representative, hereinafter referred to as the ',
+          text: 'a company established under the laws of India, having its principal office at Nagpur, Maharashtra - 440017, represented by its authorized representative, hereinafter referred to as the ',
         },
         { text: '"Receiving Party"', bold: true },
         { text: ' or ' },
